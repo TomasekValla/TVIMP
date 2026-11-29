@@ -144,6 +144,9 @@ fn main() {
     #[cfg(windows)]
     {
         desktop::start(app.borrow().cfg.close_to_tray);
+        if std::env::var_os("TVIMP_CONFIG_DIR").is_none() {
+            desktop::refresh_registration();
+        }
         ui.window().on_close_requested(desktop::close_requested);
     }
     ui.show().expect("show the main window");

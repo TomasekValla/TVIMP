@@ -648,6 +648,50 @@ pub fn explorer_menu_on() -> bool {
     explorer_menu_on_in(HKEY_CURRENT_USER)
 }
 
+/// The exe a registered command starts (`"C:\...\TVIMP.exe" --play "%1"` -> `C:\...\TVIMP.exe`).
+fn command_exe(cmd: &str) -> Option<String> {
+    let rest = cmd.trim().strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// Whether this exe takes over a registration that names `registered`: the installed TVIMP always does, any other
+/// copy only when the registered file is gone (a development copy never takes the installed one's place).
+fn should_take_over(registered: &str, exe: &str) -> bool {
+    if registered.eq_ignore_ascii_case(exe) {
+        return false;
+    }
+    let installed = std::env::var_os("LOCALAPPDATA")
+        .map(|d| Path::new(&d).join("Programs").join("TVIMP"))
+        .is_some_and(|d| Path::new(exe).parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&d.to_string_lossy())));
+    installed || !Path::new(registered).is_file()
+}
+
+/// At start: the Explorer menu and the "Open with" registration follow TVIMP when its exe moved (installed, updated,
+/// or the registered copy deleted), so they never point at a file that is gone or at an old copy.
+fn refresh_registration_in(base: HKEY, exe: &str) -> bool {
+    let mut changed = false;
+    if let Some(old) = get(base, &format!(r"{CLASSES}\Directory\shell\TVIMP.play\command"), None).as_deref().and_then(command_exe) {
+        if should_take_over(&old, exe) {
+            changed |= set_explorer_menu_in(base, exe, true);
+        }
+    }
+    if let Some(old) = get(base, &format!(r"{CLASSES}\TVIMP.flac\shell\open\command"), None).as_deref().and_then(command_exe) {
+        if should_take_over(&old, exe) {
+            if exe_name(&old) != exe_name(exe) {
+                delete(base, &format!(r"{CLASSES}\Applications\{}", exe_name(&old)));
+            }
+            changed |= register_player_in(base, exe);
+        }
+    }
+    changed
+}
+
+pub fn refresh_registration() {
+    if refresh_registration_in(HKEY_CURRENT_USER, &exe_path()) {
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,6 +726,25 @@ mod tests {
         assert!(set_explorer_menu_in(hive.0, exe, false));
         assert!(!explorer_menu_on_in(hive.0));
         assert!(get(hive.0, r"Software\Classes\SystemFileAssociations\.flac\shell\TVIMP.play", Some("MUIVerb")).is_none());
+        drop(hive);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn registration_follows_a_moved_exe() {
+        let (hive, dir) = private_hive("move");
+        let gone = r"C:\nowhere\old\TVIMP-dev.exe";
+        assert!(register_player_in(hive.0, gone));
+        assert!(set_explorer_menu_in(hive.0, gone, true));
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert!(refresh_registration_in(hive.0, &exe));
+        let menu = get(hive.0, r"Software\Classes\Directory\shell\TVIMP.play\command", None).unwrap();
+        assert_eq!(command_exe(&menu).as_deref(), Some(exe.as_str()));
+        let open = get(hive.0, r"Software\Classes\TVIMP.flac\shell\open\command", None).unwrap();
+        assert_eq!(command_exe(&open).as_deref(), Some(exe.as_str()));
+        assert!(get(hive.0, r"Software\Classes\Applications\TVIMP-dev.exe", Some("FriendlyAppName")).is_none());
+        // already right: nothing to do
+        assert!(!refresh_registration_in(hive.0, &exe));
         drop(hive);
         let _ = std::fs::remove_dir_all(dir);
     }
