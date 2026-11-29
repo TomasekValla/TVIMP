@@ -1,0 +1,12 @@
+TVIMP is free software under the GNU General Public License, version 3 or later (see LICENSE).
+
+It ships with:
+
+- Chakra Petch and Onest fonts: SIL Open Font License 1.1 (licenses/OFL-ChakraPetch.txt, licenses/OFL-Onest.txt)
+- Noto Sans SC font: SIL Open Font License 1.1 (licenses/OFL-NotoSansSC.txt)
+- Lucide icons: ISC License (licenses/LICENSE-lucide.txt)
+- Slint UI toolkit: used under the GNU GPL v3
+- Rust libraries (symphonia, ebur128, rustfft, image, rfd, serde, windows, minisign-verify and others) under
+  their MIT, Apache-2.0, BSD or MPL-2.0 licenses; the full list is in Cargo.lock in the source repository.
+
+TVIMP can use ffmpeg and ffprobe when they are installed (not shipped with TVIMP).

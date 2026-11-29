@@ -1,0 +1,725 @@
+// Building blocks shared by every view.
+
+import { Theme, Motion, Tier } from "theme.slint";
+import { Icons } from "icons.slint";
+
+export component Ico inherits Image {
+    in property <length> size: 18px;
+    width: size;
+    height: size;
+    colorize: Theme.dim;
+    image-fit: contain;
+}
+
+// Global hover tooltip (drawn once by the main window).
+// The scroll benchmark switches parts of a list row off to measure what each costs (0 in normal use).
+// 1 badges, 2 scrolling texts, 4 cover, 8 number columns, 16 all rows, 32 right panel, 64 sidebar, 128 the top
+// of the page (hero), 256 the row picture cache, 512 moving texts, 1024 the player bar.
+// While a list or panel scrolls with the wheel, the knobs, faders and sliders that pass under the pointer leave the
+// wheel to it (like a browser): scrolling the full screen deck had turned the Pitch knob by itself. Set by
+// src/scroll.rs on every scrolling wheel step, off again half a second after the last one.
+export global WheelLatch {
+    in-out property <bool> on;
+}
+
+export global Bench {
+    in-out property <int> off;
+    public pure function has(bit: int) -> bool {
+        return mod(floor(Bench.off / bit), 2) == 1;
+    }
+}
+
+export global Tip {
+    in-out property <string> text;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <bool> show;
+}
+
+// Placeholder cover for tracks without art ("Typographic"): a tile in the track's own colour
+// (from a hash of its title), a soft glow, the first letters of the title big and the title small under them.
+export struct Art {
+    tint: color,
+    glow: color,
+    initials: string,
+    caption: string,
+}
+
+// Round corners are baked into the pictures (src/shapes.rs), so covers never need a rounded clip:
+// radius in steps of 0.4 % of the side (125 = circle), corner mask (1 TL, 2 TR, 4 BL, 8 BR), shown size in px.
+export global Shapes {
+    // set once Rust has hooked up the painters: pictures asked for before that are asked again
+    in-out property <bool> ready;
+    // counts rounded covers finished in the background: covers that showed a plain picture ask again
+    in-out property <int> gen;
+    pure callback round(image, int, int, int, int) -> image;
+    pure callback art(Art, int, int, int) -> image;
+    // a record for tracks without a cover (turns), and the still light on it
+    pure callback vinyl(Art, int) -> image;
+    pure callback sheen(int) -> image;
+    // a soft round shadow; the disc fills its middle two thirds
+    pure callback shadow(int) -> image;
+    // the TVFS accent gradient on a rounded rectangle: width, height, corner radius (logical px)
+    pure callback brand(int, int, int) -> image;
+}
+
+// The TVFS gradient on a rounded shape, painted in src/shapes.rs (a gradient background comes out square in the
+// software renderer). Put it first, so the content draws on top.
+export component BrandFill inherits Image {
+    in property <length> radius;
+    source: Shapes.ready ? Shapes.brand(round(self.width / 1px), round(self.height / 1px), round(self.radius / 1px)) : @image-url("");
+    image-fit: fill;
+}
+
+export component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <length> size: 40px;
+    in property <length> icon-size: 18px;
+    in property <bool> on;
+    in property <bool> boxed: true;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked();
+    width: size;
+    height: size;
+    border-radius: boxed ? 11px : size / 2;
+    background: !boxed ? (ta.has-hover ? #ffffff0c : transparent) : on ? #2fe6c00d : (ta.has-hover ? #ffffff12 : #ffffff08);
+    border-width: boxed ? 1px : 0;
+    border-color: on ? #2fe6c040 : Theme.line;
+    opacity: enabled ? 1 : 0.4;
+    animate background { duration: Motion.fast; }
+    Ico {
+        source: root.icon;
+        size: root.icon-size;
+        colorize: root.on ? Theme.teal : (ta.has-hover ? Theme.text : Theme.dim);
+        animate colorize { duration: Motion.fast; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if self.has-hover && root.tip != "" {
+                Tip.text = root.tip;
+                Tip.x = root.absolute-position.x + root.width / 2;
+                Tip.y = root.absolute-position.y + root.height + 6px;
+                Tip.show = true;
+            } else if Tip.text == root.tip {
+                Tip.show = false;
+            }
+        }
+    }
+}
+
+// Round transport button without a frame; `on` shows a small dot under it (shuffle / repeat).
+export component CtrlBtn inherits Rectangle {
+    in property <image> icon;
+    in property <bool> on;
+    in property <bool> filled;
+    in property <length> icon-size: 18px;
+    in property <string> tip;
+    callback clicked();
+    width: 36px;
+    height: 36px;
+    Ico {
+        source: root.icon;
+        size: root.icon-size;
+        colorize: root.on ? Theme.teal : (ta.has-hover ? Theme.text : Theme.dim);
+        animate colorize { duration: Motion.fast; }
+    }
+    if root.on: Rectangle {
+        y: parent.height - 5px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.teal;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if self.has-hover && root.tip != "" {
+                Tip.text = root.tip;
+                Tip.x = root.absolute-position.x + root.width / 2;
+                Tip.y = root.absolute-position.y + root.height + 6px;
+                Tip.show = true;
+            } else if Tip.text == root.tip {
+                Tip.show = false;
+            }
+        }
+    }
+}
+
+// TVFS transport button: a round glass button; hover and "on" turn it teal.
+export component RoundBtn inherits Rectangle {
+    in property <image> icon;
+    in property <bool> on;
+    in property <string> tip;
+    in property <length> d: 38px;
+    in property <length> icon-size: 16px;
+    callback clicked();
+    width: root.d;
+    height: root.d;
+    border-radius: root.d / 2;
+    border-width: 1px;
+    background: ta.pressed ? #2fffc42e : root.on ? #2fffc424 : ta.has-hover ? #2fffc414 : #1c202a61;
+    border-color: root.on ? #2fffc480 : ta.has-hover ? #2fffc4b3 : #ffffff24;
+    animate background, border-color { duration: Motion.fast; }
+    Ico {
+        source: root.icon;
+        size: root.icon-size;
+        colorize: root.on || ta.has-hover ? #2fffc4 : #e8ecf4;
+        animate colorize { duration: Motion.fast; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if self.has-hover && root.tip != "" {
+                Tip.text = root.tip;
+                Tip.x = root.absolute-position.x + root.width / 2;
+                Tip.y = root.absolute-position.y + root.height + 6px;
+                Tip.show = true;
+            } else if Tip.text == root.tip {
+                Tip.show = false;
+            }
+        }
+    }
+}
+
+// TVFS play button: the teal-to-violet circle with a dark icon and a violet glow.
+export component PlayBtn inherits Rectangle {
+    in property <bool> playing;
+    in property <length> d: 50px;
+    out property <bool> hovered: ta.has-hover;
+    callback clicked();
+    width: root.d;
+    height: root.d;
+    border-radius: root.d / 2;
+    // the gradient circle is an SVG: a gradient background would not be rounded by the software renderer
+    background: #4aa0de;
+    drop-shadow-blur: root.d * 0.5;
+    drop-shadow-offset-y: root.d * 0.16;
+    drop-shadow-color: #8455ff8c;
+    Image { width: root.d; height: root.d; source: @image-url("../../../assets/img/play-disc.svg"); }
+    Rectangle {
+        border-radius: root.d / 2;
+        background: ta.pressed ? #00000024 : ta.has-hover ? #ffffff24 : #ffffff00;
+        animate background { duration: Motion.fast; }
+    }
+    // the triangle sits a little right of centre, so it looks centred
+    Ico {
+        source: root.playing ? Icons.pause : Icons.play;
+        size: round(root.d * 0.44 / 1px) * 1px;
+        colorize: #04101c;
+        x: (root.width - self.width) / 2 + (root.playing ? 0px : root.d * 0.035);
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: true;
+    in property <bool> primary;
+    callback clicked();
+    height: 40px;
+    width: row.preferred-width + 36px;
+    border-radius: 12px;
+    background: primary ? transparent : (ta.has-hover ? #ffffff12 : #ffffff0b);
+    border-width: primary ? 0 : 1px;
+    border-color: Theme.line2;
+    drop-shadow-blur: primary ? 24px : 0;
+    drop-shadow-offset-y: primary ? 8px : 0;
+    drop-shadow-color: primary ? #8455ff40 : transparent;
+    animate background { duration: Motion.fast; }
+    if root.primary: BrandFill { width: parent.width; height: parent.height; radius: 12px; }
+    if root.primary: Rectangle { border-radius: 12px; background: ta.pressed ? #00000024 : ta.has-hover ? #ffffff1f : #ffffff00; }
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.has-icon: VerticalLayout {
+            alignment: center;
+            Ico { source: root.icon; size: 17px; colorize: root.primary ? #ffffff : Theme.text; }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            font-family: Theme.body;
+            font-size: 14px;
+            font-weight: 600;
+            color: root.primary ? #ffffff : Theme.text;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <int> tier;
+    in property <length> font-size: 11px;
+    height: 20px;
+    width: text == "" ? 0 : t.preferred-width + 12px;
+    visible: text != "";
+    border-radius: 6px;
+    background: Tier.bg(tier);
+    border-width: 1px;
+    border-color: Tier.border(tier);
+    // centred as femtovg (the real window) draws it; the software renderer of the snapshots draws text ~2 px higher
+    t := Text {
+        y: (parent.height - self.height) / 2;
+        text: root.text;
+        font-family: Theme.body;
+        font-size: root.font-size;
+        font-weight: 500;
+        color: Tier.fg(root.tier);
+    }
+}
+
+export component TypoArt inherits Rectangle {
+    in property <Art> art;
+    in property <int> rq;
+    in property <int> corners: 15;
+    // the small title line fades out (a card's hover buttons sit there)
+    in property <bool> hide-caption;
+    property <length> side: min(self.width, self.height);
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: Shapes.ready ? Shapes.art(root.art, root.rq, root.corners, round(root.side / 1px)) : @image-url("");
+        image-fit: fill;
+    }
+    if root.side >= 34px: Text {
+        x: root.side * 0.075;
+        y: root.height - root.side * 0.075 - (root.side >= 110px ? root.side * 0.09 : 0px) - self.preferred-height;
+        text: root.art.initials;
+        font-family: Theme.head;
+        font-weight: 700;
+        font-size: max(11px, round(root.side * 0.24 / 1px) * 1px);
+        color: #ffffffe0;
+    }
+    if root.side >= 110px: Text {
+        x: root.side * 0.075;
+        y: root.height - root.side * 0.075 - self.preferred-height;
+        width: root.width - root.side * 0.15;
+        text: root.art.caption;
+        font-size: max(10px, round(root.side * 0.055 / 1px) * 1px);
+        color: #ffffff99;
+        // clip, not elide: Slint draws nothing at all for an elided CJK line here
+        overflow: clip;
+        opacity: root.hide-caption ? 0 : 1;
+        animate opacity { duration: Motion.fast; }
+    }
+}
+
+export component Cover inherits Rectangle {
+    in property <image> image;
+    in property <bool> has-image;
+    in property <length> radius: 12px;
+    in property <int> corners: 15;
+    in property <Art> art;
+    in property <bool> hide-caption;
+    // false for covers in list rows, cards, chips and the queue: their rows are refreshed one by one when a rounded
+    // copy is ready (following Shapes.gen threw away the cached picture of every row at once, ~50 ms with a long
+    // queue); single covers (header, now playing) follow it
+    in property <bool> follow-gen: true;
+    property <int> rq: round(root.radius / max(1px, root.width) * 250);
+    TypoArt { width: parent.width; height: parent.height; art: root.art; rq: root.rq; corners: root.corners; hide-caption: root.hide-caption; visible: !root.has-image; }
+    // always there, hidden without a picture: an `if` here was sometimes left out by Slint 1.16 inside repeated rows
+    // (cards added when the column count grew showed the lettering instead of their cover)
+    Image {
+        visible: root.has-image;
+        width: parent.width;
+        height: parent.height;
+        source: !root.has-image ? root.image : Shapes.ready ? Shapes.round(root.image, root.rq, root.corners, round(root.width / 1px), root.follow-gen ? Shapes.gen : 0) : root.image;
+        image-fit: fill;
+    }
+}
+
+export component Switch inherits Rectangle {
+    in-out property <bool> on;
+    callback toggled(bool);
+    width: 44px;
+    height: 26px;
+    border-radius: 13px;
+    background: on ? Theme.teal : #ffffff1a;
+    animate background { duration: Motion.normal; }
+    knob := Rectangle {
+        x: root.on ? 21px : 3px;
+        y: 3px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: #ffffff;
+        animate x { duration: Motion.normal; easing: Motion.out; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.on = !root.on;
+            root.toggled(root.on);
+        }
+    }
+}
+
+// Horizontal slider (seek bar, volume), Spotify-like: a thin bar; on hover it grows a little, the fill turns to the
+// accent and a knob appears; press anywhere to jump, drag to scrub (`moved` live, `committed` on release). `value` 0..1.
+export component Slider inherits Rectangle {
+    in property <float> value;
+    in property <brush> fill: #dfe4ee;
+    in property <brush> active-fill: Theme.brand;
+    in property <length> bar: 4px;
+    in property <bool> enabled: true;
+    // > 0: the mouse wheel moves the value by this step (the volume)
+    in property <float> wheel-step;
+    // crossfade view (both tracks in a row): where the overlap sits (0..1), how far the view is shown (0..1), and
+    // the small labels above the bar (empty: none)
+    in property <float> zone-a;
+    in property <float> zone-b;
+    in property <float> zone-mix;
+    in property <string> label-a;
+    in property <string> label-b;
+    in property <string> label-zone;
+    property <length> zw: max(28px, (root.zone-b - root.zone-a) * root.width);
+    property <length> zc: (root.zone-a + root.zone-b) / 2 * root.width;
+    out property <bool> dragging: ta.pressed;
+    out property <float> drag-value;
+    callback moved(float);
+    callback committed(float);
+    property <bool> hot: (ta.has-hover || ta.pressed) && root.enabled;
+    property <float> shown: clamp(root.dragging ? root.drag-value : root.value, 0, 1);
+    height: 22px;
+    min-width: 40px;
+    Rectangle {
+        y: (root.height - self.height) / 2;
+        height: root.hot ? root.bar + 2px : root.bar;
+        border-radius: self.height / 2;
+        background: #ffffff1c;
+        animate height { duration: Motion.fast; easing: Motion.out; }
+        // the next track's part of the row, tinted violet
+        if root.zone-mix > 0.01: Rectangle {
+            x: root.zc + root.zw / 2;
+            width: max(0px, parent.width - self.x);
+            border-radius: parent.height / 2;
+            background: #8455ff70;
+            opacity: root.zone-mix;
+        }
+        // at rest a plain rounded fill; while hovered the accent gradient, its round start a dot in the start colour
+        // (gradient fills lose their round ends in the software renderer) and its end under the knob
+        Rectangle {
+            x: 0;
+            width: parent.width * root.shown;
+            border-radius: parent.height / 2;
+            background: root.fill;
+            visible: !root.hot;
+        }
+        if root.hot: Rectangle {
+            x: 0;
+            width: min(parent.height, parent.width * root.shown);
+            border-radius: parent.height / 2;
+            background: #00e6bd;
+        }
+        if root.hot: Rectangle {
+            x: parent.height / 2;
+            width: max(0px, parent.width * root.shown - parent.height / 2);
+            background: root.active-fill;
+        }
+    }
+    // the overlap of the two tracks, pink, over the fill
+    if root.zone-mix > 0.01: Rectangle {
+        x: root.zc - root.zw / 2;
+        width: root.zw;
+        y: (root.height - self.height) / 2;
+        height: root.bar + 6px;
+        border-radius: self.height / 2;
+        background: #ff5fa8c0;
+        opacity: root.zone-mix;
+    }
+    // labels above: the old track, the overlap, the new track
+    if root.zone-mix > 0.01 && root.label-zone != "": Rectangle {
+        y: -16px;
+        height: 16px;
+        opacity: root.zone-mix;
+        property <length> pw: zt.preferred-width + 14px;
+        Rectangle {
+            x: clamp(root.zc - self.width / 2, 0px, root.width - self.width);
+            width: parent.pw;
+            border-radius: 8px;
+            background: #ff5fa81f;
+            border-width: 1px;
+            border-color: #ff5fa840;
+            zt := Text { text: root.label-zone; font-size: 11px; font-weight: 600; color: #ff8ac4; }
+        }
+        Text {
+            x: 0;
+            width: max(0px, root.zc - parent.pw / 2 - 10px);
+            text: root.label-a;
+            font-size: 11px;
+            color: Theme.dim;
+            vertical-alignment: center;
+            // clip, not elide: an elided CJK line draws nothing
+            overflow: clip;
+        }
+        Text {
+            x: root.zc + parent.pw / 2 + 10px;
+            width: max(0px, root.width - self.x);
+            text: root.label-b;
+            font-size: 11px;
+            color: Theme.dim;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            // clip, not elide: an elided CJK line draws nothing
+            overflow: clip;
+        }
+    }
+    // the knob: white with a teal ring while held or hovered (TVFS); in the crossfade view it always shows
+    property <length> k: root.hot ? 14px : 10px;
+    Rectangle {
+        visible: root.hot || root.zone-mix > 0.5;
+        x: root.width * root.shown - self.width / 2;
+        y: (root.height - self.height) / 2;
+        width: root.k + (root.hot ? 8px : 0px);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.hot ? #2fffc440 : #2fffc400;
+        animate width { duration: Motion.fast; easing: Motion.out; }
+        Rectangle {
+            width: root.k;
+            height: root.k;
+            border-radius: root.k / 2;
+            background: #ffffff;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: #00000099;
+            animate width, height { duration: Motion.fast; easing: Motion.out; }
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        scroll-event(e) => {
+            if root.wheel-step <= 0 || e.delta-y == 0 || WheelLatch.on {
+                return reject;
+            }
+            root.drag-value = clamp(root.value + (e.delta-y > 0 ? root.wheel-step : -root.wheel-step), 0, 1);
+            root.committed(root.drag-value);
+            return accept;
+        }
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                root.drag-value = clamp(self.mouse-x / max(1px, root.width), 0, 1);
+                root.moved(root.drag-value);
+            }
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                root.committed(root.drag-value);
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.drag-value = clamp(self.mouse-x / max(1px, root.width), 0, 1);
+                root.moved(root.drag-value);
+            }
+        }
+    }
+}
+
+// m:ss / h:mm:ss for a number of seconds (the seek bar shows the scrub position while dragging)
+export global Fmt {
+    // "artist  ·  genre" (either may be missing)
+    pure public function who(artist: string, genre: string) -> string {
+        if genre == "" { return artist; }
+        if artist == "" { return genre; }
+        return artist + "  ·  " + genre;
+    }
+    pure public function time(secs: float) -> string {
+        if secs < 0 { return "0:00"; }
+        if secs >= 3600 {
+            return floor(secs / 3600) + ":" + (mod(floor(secs / 60), 60) < 10 ? "0" : "") + mod(floor(secs / 60), 60) + ":" + (mod(floor(secs), 60) < 10 ? "0" : "") + mod(floor(secs), 60);
+        }
+        return floor(secs / 60) + ":" + (mod(floor(secs), 60) < 10 ? "0" : "") + mod(floor(secs), 60);
+    }
+}
+
+
+// Two copies of a marquee's text, `gap` apart (the loop shows the second while the first leaves).
+component MarqueeCopies inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size;
+    in property <int> font-weight;
+    in property <string> font-family;
+    in property <color> tcolor;
+    in property <length> text-w;
+    in property <length> gap;
+    width: text-w * 2 + gap;
+    Text { x: 0; text: root.text; font-size: root.font-size; font-weight: root.font-weight; font-family: root.font-family; color: root.tcolor; }
+    Text { x: root.text-w + root.gap; text: root.text; font-size: root.font-size; font-weight: root.font-weight; font-family: root.font-family; color: root.tcolor; }
+}
+
+// Long text: an ellipsis at rest. While `active` (hovered for a moment) it holds, then glides with a soft start and
+// stop at a calm speed and loops through a second copy after a gap. The edge fades (drawn in `fade-color`, the
+// background under the text) exist only while it moves; their width follows the speed.
+export component Marquee inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <string> font-family: Theme.body;
+    in property <color> tcolor: Theme.text;
+    in property <color> fade-color: Theme.bg;
+    in property <bool> active;
+    in property <TextHorizontalAlignment> align: left;
+    // the edge fades are drawn in `fade-color`; off where the background is not one solid colour
+    in property <bool> fades: true;
+    // a link (to the album / artist): the text underlines on hover; the bool says Ctrl or Shift was held
+    in property <bool> link;
+    out property <bool> link-hover: link-ta.has-hover;
+    callback link-clicked(bool);
+    // px per second, hold before each pass, soft start/stop, gap between the copies, delay after hover
+    property <float> speed: 30;
+    property <float> hold-ms: 1800;
+    property <float> ramp-ms: 700;
+    property <length> gap: 56px;
+    // hover delay before it starts; 0 for texts that run on their own
+    in property <float> delay-ms: 450;
+    // never ask the layout for the text's width: long titles must not push or overflow their column
+    min-width: 0px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    // natural width, measured on the (always laid out) first scrolling copy
+    property <length> text-w: copy1.preferred-width;
+    // the text's natural width, for layouts that want to size a marquee to its content
+    out property <length> natural: copy1.preferred-width;
+    property <bool> overflows: text-w > root.width + 1px;
+    property <bool> want: active && overflows && !Bench.has(512);
+    property <duration> started;
+    property <float> since: want ? (animation-tick() - started) / 1ms - delay-ms : -1;
+    property <bool> run: since > 0;
+    // only while the text actually moves: during the holds it rests (with its ellipsis, no fades)
+    property <bool> moving: run && g > 0;
+    // large texts: Slint's ellipsis drew large CJK text as nothing, so they rest clipped instead
+    in property <bool> use-elide: true;
+    property <float> dist: (text-w + gap) / 1px;
+    property <float> glide-ms: dist / speed * 1000 + ramp-ms;
+    property <float> u: run ? mod(since, hold-ms + glide-ms) : 0;
+    property <float> g: max(0, u - hold-ms);
+    property <float> v: speed / 1000;
+    // trapezoid speed profile: distance covered after g ms of a pass, and the current speed (0..1)
+    property <float> covered: g <= 0 ? 0 : g < ramp-ms ? v * g * g / (2 * ramp-ms) : g > glide-ms - ramp-ms ? v * (glide-ms - ramp-ms) - v * (glide-ms - g) * (glide-ms - g) / (2 * ramp-ms) : v * ramp-ms / 2 + v * (g - ramp-ms);
+    property <float> k: g <= 0 ? 0 : g < ramp-ms ? g / ramp-ms : g > glide-ms - ramp-ms ? (glide-ms - g) / ramp-ms : 1;
+    property <length> offset: -min(covered, dist) * 1px;
+    changed want => {
+        if want { started = animation-tick(); }
+    }
+    clip: true;
+    // fixed line height: measuring text with fallback (CJK) glyphs sometimes gave 0 and clipped the line away
+    height: round(root.font-size * 1.4 / 1px) * 1px;
+    // no `if` in here: inside repeated rows Slint 1.16 sometimes left an `if` child out (invisible titles)
+    // at rest: the plain text when it fits, the elided one only when it does not (an elided CJK title at large sizes
+    // was not drawn at all, so the ellipsis path is used only where it is needed)
+    Text {
+        visible: !root.moving && (!root.overflows || !root.use-elide);
+        width: root.width;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        font-family: root.font-family;
+        color: root.tcolor;
+        horizontal-alignment: root.align;
+    }
+    Text {
+        visible: !root.moving && root.overflows && root.use-elide;
+        width: root.width;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        font-family: root.font-family;
+        color: root.tcolor;
+        overflow: elide;
+        horizontal-alignment: root.align;
+    }
+    // The moving text. The middle shows it fully; each edge (22 px x speed wide) is cut into 6 strips that show the same
+    // text more and more transparent, so the edges fade without painting anything over the background. The strips
+    // exist only while this marquee runs.
+    property <length> fw: root.fades ? 22px * root.k : 0px;
+    Rectangle {
+        visible: root.moving;
+        x: root.fw;
+        width: max(0px, root.width - 2 * root.fw);
+        clip: true;
+        MarqueeCopies { x: root.offset - root.fw; text: root.text; font-size: root.font-size; font-weight: root.font-weight; font-family: root.font-family; tcolor: root.tcolor; text-w: root.text-w; gap: root.gap; }
+    }
+    // measures the natural width (laid out even while hidden)
+    copy1 := Text {
+        visible: false;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        font-family: root.font-family;
+    }
+    if root.moving && root.fw > 0.5px: Rectangle {
+        for s in 6: Rectangle {
+            x: s * root.fw / 6;
+            width: root.fw / 6 + 0.5px;
+            clip: true;
+            opacity: (s + 0.5) / 6;
+            MarqueeCopies { x: root.offset - s * root.fw / 6; text: root.text; font-size: root.font-size; font-weight: root.font-weight; font-family: root.font-family; tcolor: root.tcolor; text-w: root.text-w; gap: root.gap; }
+        }
+        for s in 6: Rectangle {
+            x: root.width - root.fw + s * root.fw / 6;
+            width: root.fw / 6 + 0.5px;
+            clip: true;
+            opacity: (5.5 - s) / 6;
+            MarqueeCopies { x: root.offset - (root.width - root.fw + s * root.fw / 6); text: root.text; font-size: root.font-size; font-weight: root.font-weight; font-family: root.font-family; tcolor: root.tcolor; text-w: root.text-w; gap: root.gap; }
+        }
+    }
+    // over the text only, from its left edge (without x Slint centres a narrower child: the underline and the
+    // clickable area sat in the middle of the column, as a stray line under empty space)
+    link-ta := TouchArea {
+        x: root.align == TextHorizontalAlignment.right ? root.width - self.width : root.align == TextHorizontalAlignment.center ? (root.width - self.width) / 2 : 0px;
+        width: min(root.natural, root.width);
+        enabled: root.link;
+        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+        property <bool> mods;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                self.mods = e.modifiers.control || e.modifiers.shift;
+            }
+        }
+        clicked => { root.link-clicked(self.mods); }
+    }
+    Rectangle {
+        visible: root.link && link-ta.has-hover && !root.moving;
+        x: link-ta.x;
+        y: round((root.height / 2 + root.font-size * 0.6) / 1px) * 1px;
+        width: link-ta.width;
+        height: 1px;
+        background: root.tcolor;
+    }
+}
+
+// The animated "now playing" bars.
+// Whether the player plays (paused: the playing track's bars stand still as three dots, like Spotify).
+export global PlayState {
+    in-out property <bool> playing;
+}
+
+export component EqBars inherits Rectangle {
+    in property <bool> playing: PlayState.playing;
+    width: 13px;
+    height: 12px;
+    // pause / play glides between the moving bars and three still dots (no jump)
+    property <float> mix: playing ? 1 : 0;
+    animate mix { duration: 380ms; easing: ease-in-out; }
+    // the bars keep moving while they settle; fully paused, nothing redraws
+    property <float> t: mix > 0.001 ? animation-tick() / 1ms / 900 : 0;
+    for i in 3: Rectangle {
+        x: i * 5px;
+        width: 3px;
+        border-radius: 1.5px;
+        background: Theme.teal;
+        height: 3px + 9px * (0.5 + 0.5 * sin((root.t + i * 0.33) * 360deg)) * root.mix;
+        // bottom-aligned while playing, centred as dots
+        y: (parent.height - self.height) / 2 + (parent.height - self.height) / 2 * root.mix;
+    }
+}

@@ -1,0 +1,103 @@
+name: Release
+
+# Tag `vX.Y.Z` -> builds TVIMP for Windows x64, signs the files with minisign (a free key, not an OS code-signing
+# certificate) and publishes a GitHub release that the in-app updater and install/windows.ps1 read.
+# A push to the branch `release-test` runs the build only.
+#
+# One-time setup: `minisign -G -W`, put the public key into crates/tvimp/src/update.rs (PUBLIC_KEY) and
+# install/windows.ps1, and add the repo secret MINISIGN_KEY (the contents of the secret key file).
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [release-test]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Version must match the tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Cargo.toml says $v, the tag is $GITHUB_REF_NAME"; exit 1; }
+
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked -p tvimp
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage, out | Out-Null
+          Copy-Item target/release/TVIMP.exe out/TVIMP-windows-x64.exe
+          Copy-Item target/release/TVIMP.exe, LICENSE, packaging/THIRD-PARTY.txt stage/
+          New-Item -ItemType Directory -Force stage/licenses | Out-Null
+          Copy-Item assets/fonts/OFL-ChakraPetch.txt, assets/fonts/OFL-Onest.txt, assets/fonts/cjk/OFL-NotoSansSC.txt, assets/icons/LICENSE-lucide.txt stage/licenses/
+          Compress-Archive -Path stage/* -DestinationPath out/TVIMP-windows-x64-portable.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages
+          path: out/*
+
+  # The only job that sees the signing key: no checkout, no third-party tool, only the packages and the
+  # distribution's minisign. It hands back the signatures alone.
+  sign:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: packages
+          path: dist
+
+      - name: Sign with minisign
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y minisign
+          printf '%s\n' "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
+          # the signed comment names the file and the release version (tab separated): the updater installs a file
+          # only when it names that exact asset and a version newer than its own; the install script checks the name
+          for f in dist/TVIMP-*; do
+            comment=$(printf 'timestamp:%s\tfile:%s\tversion:%s' "$(date +%s)" "$(basename "$f")" "$GITHUB_REF_NAME")
+            minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "$comment" < /dev/null
+          done
+          rm -f "$RUNNER_TEMP/minisign.key"
+          mkdir sigs && mv dist/*.minisig sigs/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signatures
+          path: sigs/*
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+          pattern: "{packages,signatures}"
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          # tags with a suffix (v1.1.0-pre.1) are pre-releases: the updater and the install script skip them
+          prerelease: ${{ contains(github.ref_name, '-') }}

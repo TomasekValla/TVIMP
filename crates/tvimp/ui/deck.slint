@@ -1,0 +1,1824 @@
+// Sound rack and parametric EQ, ported from the naTiVeFS audio player (ui/audio.slint) by tools/port-deck.py,
+// then adjusted by hand. The player window's interface lives in the global `Deck`.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { BrandFill, WheelLatch } from "widgets.slint";
+
+export global Palette {
+    in-out property <bool> light: false;
+    out property <color> bg: light ? #eef6f5 : #03070a;
+    out property <color> glass: light ? #f5f8fc6b : #1c202a61;
+    out property <color> border: light ? #1414281f : #ffffff24;
+    out property <color> text: light ? #12121a : #ffffff;
+    out property <color> dim: light ? #525870 : #9aa6bd;
+    out property <color> accent: light ? #7c4dff : #b083ff;
+    // `--accent-secondary`: text/borders. Status dots keep the dark value in both themes (fixed in the web CSS).
+    out property <color> good: light ? #00a886 : #2fffc4;
+    out property <color> dot-good: #2fffc4;
+    out property <color> warn: #ffd866;
+    out property <color> bad: light ? #e0524a : #ff6b6b;
+    // text on the teal→violet gradient is white in both themes
+    out property <color> on-brand: #ffffff;
+    out property <color> shadow: light ? #7c4dff38 : #000000b3;
+    out property <color> shadow-soft: light ? #7c4dff24 : #00000066;
+    out property <color> scrim: light ? #12121a66 : #000000a6;
+    out property <color> dialog: light ? #f6f8fc : #14111f;
+    out property <brush> brand: @linear-gradient(135deg, #00e6bd 0%, #8455ff 100%);
+}
+
+
+
+// web: `transition: transform .45s var(--spring), color .15s, border-color .15s, background .15s`
+export global NaMotion {
+    out property <duration> fast: 150ms;
+    out property <duration> spring: 450ms;
+    out property <duration> press: 70ms;
+}
+
+component Icon inherits Image {
+    in property <brush> tint;
+    colorize: root.tint;
+    image-rendering: smooth;
+}
+
+// .icon-btn (34 px) / .icon-btn.small (30 px) / .ctrl-btn (46 px) / .ctrl-btn.primary (62 px)
+component RoundBtn inherits Rectangle {
+    in property <image> icon;
+    in property <length> size: 34px;
+    in property <length> icon-size: 17px;
+    in property <bool> primary;
+    // .ctrl-btn: white icon; .icon-btn: secondary text colour
+    in property <bool> ctrl;
+    in property <bool> off;
+    in property <bool> on;
+    in property <bool> muted;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    // pause bars drawn as shapes: an SVG switched in during the press animation stayed rasterized at the pressed size
+    // and showed jagged edges and light pixels
+    in property <bool> pause;
+    callback clicked();
+    width: root.size;
+    height: root.size;
+    opacity: root.off ? 0.45 : (root.enabled ? 1 : 0.4);
+    // press squish (web: transform scale(.9) with a spring). Sizes are recomputed instead of
+    // `transform-scale`, which renders the button as a scaled bitmap (blurry, heavy text and icons).
+    property <float> s: ta.pressed && root.enabled ? 0.9 : 1;
+    animate s { duration: ta.pressed ? NaMotion.press : NaMotion.spring; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+    shape := Rectangle {
+        width: root.size * root.s;
+        height: root.size * root.s;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: self.width / 2;
+        drop-shadow-blur: root.primary ? 30px : (root.on ? 14px : 0px);
+        drop-shadow-offset-y: root.primary ? 10px : 0px;
+        drop-shadow-color: root.primary ? #8455ff99 : (root.on ? #2fffc48c : transparent);
+        background: root.primary ? Palette.brand
+            : root.on ? #2fffc4
+            : (ta.has-hover && root.ctrl && root.enabled) ? #2fffc41a : #1c202a61;
+        border-width: root.primary ? 0px : 1px;
+        border-color: root.on ? #2fffc4
+            : root.muted ? #b083ff
+            : (ta.has-hover && root.enabled) ? #2fffc4 : #ffffff24;
+        animate border-color, background { duration: NaMotion.fast; easing: ease; }
+        Rectangle {
+            // .ctrl-btn.primary:hover { filter: brightness(1.12) }
+            visible: root.primary;
+            border-radius: parent.width / 2;
+            background: ta.has-hover ? #ffffff1f : #ffffff00;
+            animate background { duration: NaMotion.fast; }
+        }
+    }
+    if root.pause : Rectangle {
+        // the web's pause.svg: two 4.5 x 15 bars 3 apart in a 24 px box
+        property <length> unit: root.icon-size * root.s / 24;
+        property <brush> bar: root.primary || root.on ? #04101c : #ffffff;
+        width: self.unit * 12;
+        height: self.unit * 15;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        Rectangle { x: 0px; y: 0px; width: parent.unit * 4.5; height: parent.height; border-radius: parent.unit * 1.4; background: parent.bar; }
+        Rectangle { x: parent.unit * 7.5; y: 0px; width: parent.unit * 4.5; height: parent.height; border-radius: parent.unit * 1.4; background: parent.bar; }
+    }
+    Icon {
+        visible: !root.pause;
+        width: root.icon-size * root.s;
+        height: root.icon-size * root.s;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        tint: root.primary || root.on ? #04101c
+            : root.muted ? #b083ff
+            : (ta.has-hover && root.enabled) ? #2fffc4
+            : root.ctrl ? #ffffff : #9aa6bd;
+        animate tint { duration: NaMotion.fast; }
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+}
+
+// .pill: Download / EQ
+component PillBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    // web #btnEq.is-active: a teal dot in the corner
+    in property <bool> dot;
+    callback clicked();
+    height: 42px;
+    opacity: root.enabled ? 1 : 0.4;
+    property <float> s: ta.pressed && root.enabled ? 0.9 : 1;
+    animate s { duration: ta.pressed ? NaMotion.press : NaMotion.spring; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+    property <color> fg: ta.has-hover && root.enabled ? #b083ff : #ffffff;
+    animate fg { duration: NaMotion.fast; }
+    Rectangle {
+        width: root.width * root.s;
+        height: root.height * root.s;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 14px * root.s;
+        background: #0f0c1c59;
+        border-width: 1px;
+        border-color: ta.has-hover && root.enabled ? #b083ff : #ffffff24;
+        animate border-color { duration: NaMotion.fast; }
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 7px * root.s;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            width: 16px * root.s;
+            height: 16px * root.s;
+            source: root.icon;
+            tint: root.fg;
+        }
+        Text {
+            vertical-alignment: center;
+            text: root.label;
+            font-size: 12.8px * root.s;
+            font-weight: 600;
+            color: root.fg;
+        }
+    }
+    if root.dot : Rectangle {
+        x: root.width - 17px;
+        y: 8px;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: #2fffc4;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: #2fffc4;
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+}
+
+// .norm-chip (and the native Bit-perfect chip in the same style)
+component SmallChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> highlight;
+    callback clicked();
+    // width from the unscaled text, so the squish does not move the neighbours
+    width: measure.preferred-width + 22px;
+    height: 25px;
+    property <float> s: ta.pressed ? 0.92 : 1;
+    animate s { duration: ta.pressed ? NaMotion.press : NaMotion.spring; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+    measure := Text {
+        visible: false;
+        text: root.label;
+        font-family: Theme.body;
+        font-size: 10.24px;
+        font-weight: 600;
+    }
+    Rectangle {
+        width: root.width * root.s;
+        height: root.height * root.s;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: self.height / 2;
+        border-width: 1px;
+        border-color: root.highlight ? #2fffc459 : #ffffff24;
+        background: root.highlight ? #2fffc414 : transparent;
+        animate border-color, background { duration: NaMotion.fast; }
+    }
+    t := Text {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        text: root.label;
+        font-family: Theme.body;
+        font-size: 10.24px * root.s;
+        font-weight: 600;
+        color: root.highlight ? #2fffc4 : (ta.has-hover ? #ffffff : #9aa6bd);
+        animate color { duration: NaMotion.fast; }
+    }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
+// .seek: 6 px track, gradient fill up to the position, 16 px white thumb with a teal ring
+
+
+// Device / mode menu (native)
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <string> note;
+    in property <bool> selected;
+    callback clicked();
+    height: root.note == "" ? 32px : 44px;
+    border-radius: 10px;
+    background: ta.has-hover ? #ffffff10 : transparent;
+    animate background { duration: NaMotion.fast; }
+    Rectangle {
+        x: 10px;
+        y: 10px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        border-width: 1.5px;
+        border-color: root.selected ? #2fffc4 : #9aa6bd;
+        Rectangle {
+            visible: root.selected;
+            x: 3px;
+            y: 3px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: #2fffc4;
+        }
+    }
+    Text {
+        x: 32px;
+        y: 8px;
+        width: parent.width - 40px;
+        text: root.label;
+        font-size: 12.5px;
+        font-weight: root.selected ? 600 : 400;
+        color: #ffffff;
+        overflow: elide;
+    }
+    if root.note != "" : Text {
+        x: 32px;
+        y: 25px;
+        width: parent.width - 40px;
+        text: root.note;
+        font-size: 10.5px;
+        color: #9aa6bd;
+        overflow: elide;
+    }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
+component MenuHeading inherits Text {
+    font-family: Theme.body;
+    font-size: 9.6px;
+    font-weight: 700;
+    letter-spacing: 0.768px;
+    color: #9aa6bd;
+}
+
+// ── Sound rack (web: .rack, .group, .knob, .chip) ──
+
+export struct KnobData {
+    name: string,
+    color: color,
+    // value position 0..1 and the default's position
+    n: float,
+    def-n: float,
+    bipolar: bool,
+    value: string,
+    changed: bool,
+    // depends on a knob that is not turned up yet (dimmed, the tip says why)
+    idle: bool,
+    // Volume above 100 %: the boost zone turns warm
+    hot: bool,
+    tip: string,
+}
+
+export struct PresetChip {
+    name: string,
+    index: int,
+    active: bool,
+    tip: string,
+}
+
+export struct PresetLine {
+    cat: string,
+    // chips start after the 46 px category column (every line except Original)
+    indent: bool,
+    chips: [PresetChip],
+}
+
+// 270° FL-style dial, drawn in the web's 100-unit box (viewBox -50 -50 100 100) at 58 px
+component Knob inherits Rectangle {
+    in property <KnobData> k;
+    in property <bool> enabled: true;
+    callback drag(float);
+    callback reset();
+    callback wheel(float);
+    callback edit(string);
+    callback show-tip(length, length);
+    callback hide-tip();
+    property <bool> pointer-moved;
+    // dial size (the EQ strip uses 30 px knobs without a label)
+    in property <length> dial: 58px;
+    in property <bool> label-shown: true;
+    width: root.label-shown ? 70px : root.dial + 6px;
+    height: root.label-shown ? 87px : root.dial + 4px;
+    property <float> u: root.dial / 100px;
+    property <length> cx: root.dial / 2;
+    // drawn position: exactly under the hand while dragging; jumps (preset, reset, typed value)
+    // glide with a springy ease (the web runs a spring simulation)
+    property <float> disp: root.k.n;
+    animate disp { duration: ta.pressed ? 0ms : 260ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
+    property <float> ang: -135 + 270 * root.disp;
+    property <float> a0: -135 + 270 * (root.k.bipolar ? root.k.def-n : 0);
+    property <float> lo: max(-147, min(root.a0, root.ang));
+    property <float> hi: min(147, max(root.a0, root.ang));
+    property <bool> show-value: ta.has-hover || ta.pressed || la.has-hover || root.editing;
+    property <float> squish: ta.pressed ? 0.93 : 1;
+    animate squish { duration: ta.pressed ? 70ms : 450ms; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+    property <float> glow: ta.pressed ? 1 : ta.has-hover ? 0.45 : 0;
+    animate glow { duration: 150ms; }
+    in-out property <bool> editing;
+    property <float> anchor;
+    property <color> arc-color: root.k.hot ? #ffb36b : root.k.color;
+    opacity: root.enabled ? 1 : 0.4;
+
+    pure function arc(d0: float, d1: float) -> string {
+        "M \{44 * sin(d0 * 1deg)} \{-44 * cos(d0 * 1deg)} A 44 44 0 \{abs(d1 - d0) > 180 ? 1 : 0} \{d1 > d0 ? 1 : 0} \{44 * sin(d1 * 1deg)} \{-44 * cos(d1 * 1deg)}"
+    }
+
+    dial := Rectangle {
+        x: (root.width - root.dial) / 2;
+        y: 2px;
+        width: root.dial;
+        height: root.dial;
+        opacity: root.k.idle ? 0.38 : 1;
+        animate opacity { duration: 250ms; }
+        // glow behind the dial (pressed / hovered)
+        Rectangle {
+            border-radius: self.width / 2;
+            opacity: root.glow;
+            background: @radial-gradient(circle, root.arc-color.with-alpha(0.35) 0%, root.arc-color.with-alpha(0.35) 55%, root.arc-color.with-alpha(0) 100%);
+        }
+        // track
+        Path {
+            width: root.dial;
+            height: root.dial;
+            viewbox-x: -50;
+            viewbox-y: -50;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            commands: root.arc(-135, 135);
+            stroke: #ffffff1a;
+            stroke-width: 5px * root.u;
+            stroke-line-cap: round;
+        }
+        // value arc
+        if root.hi - root.lo > 0.5 : Path {
+            width: root.dial;
+            height: root.dial;
+            viewbox-x: -50;
+            viewbox-y: -50;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            commands: root.arc(root.lo, root.hi);
+            stroke: root.k.idle ? root.arc-color.transparentize(0.6) : root.arc-color;
+            stroke-width: 5px * root.u;
+            stroke-line-cap: round;
+        }
+        // default position dot
+        Rectangle {
+            property <float> da: -135 + 270 * root.k.def-n;
+            width: 3.2px * root.u;
+            height: self.width;
+            x: root.cx + 44px * root.u * sin(self.da * 1deg) - self.width / 2;
+            y: root.cx - 44px * root.u * cos(self.da * 1deg) - self.height / 2;
+            border-radius: self.width / 2;
+            background: #ffffff73;
+        }
+        // body (squishes on press)
+        Rectangle {
+            width: 68px * root.u * root.squish;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 + 3px * root.u;
+            border-radius: self.width / 2;
+            background: #00000073;
+        }
+        body := Rectangle {
+            width: 66px * root.u * root.squish;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            background: @radial-gradient(circle, #232836 0%, #161a23 60%, #0c0e14 100%);
+            border-width: 1px;
+            border-color: #ffffff21;
+            clip: true;
+            // highlight towards the top left (the web's gradient centre at 35 % / 28 %)
+            Rectangle {
+                width: parent.width * 1.1;
+                height: self.width;
+                x: parent.width * 0.35 - self.width / 2;
+                y: parent.height * 0.28 - self.height / 2;
+                background: @radial-gradient(circle, #3a4152 0%, #3a415200 70%);
+            }
+            Rectangle {
+                width: 52px * root.u * root.squish;
+                height: self.width;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: self.width / 2;
+                border-width: 1px;
+                border-color: #ffffff0d;
+            }
+        }
+        // pointer: white line from r 13 to 28 with a coloured cap
+        Rectangle {
+            width: root.dial;
+            height: root.dial;
+            transform-rotation: root.ang * 1deg;
+            Rectangle {
+                width: 4px * root.u;
+                height: 15px * root.u * root.squish + self.width;
+                x: (parent.width - self.width) / 2;
+                y: parent.height / 2 - 28px * root.u * root.squish - self.width / 2;
+                border-radius: self.width / 2;
+                background: #ffffff;
+            }
+            Rectangle {
+                width: 5.2px * root.u;
+                height: self.width;
+                x: (parent.width - self.width) / 2;
+                y: parent.height / 2 - 28px * root.u * root.squish - self.height / 2;
+                border-radius: self.width / 2;
+                background: root.arc-color;
+            }
+        }
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.anchor = root.k.n;
+                    root.hide-tip();
+                } else if e.kind == PointerEventKind.move && !self.pressed {
+                    root.pointer-moved = true;
+                } else if e.kind == PointerEventKind.move && self.pressed {
+                    root.drag(root.anchor + ((self.mouse-x - self.pressed-x) - (self.mouse-y - self.pressed-y)) / 230px * (e.modifiers.shift || e.modifiers.control || e.modifiers.alt ? 0.15 : 1));
+                }
+            }
+            double-clicked => { root.reset(); }
+            // the web hides the tip when the pointer leaves the knob (it stayed until another knob was hovered)
+            changed has-hover => {
+                if !self.has-hover { root.pointer-moved = false; root.hide-tip(); }
+            }
+            scroll-event(e) => {
+                if WheelLatch.on { return reject; }
+                root.wheel((e.delta-x != 0 && abs(e.delta-x) > abs(e.delta-y) ? e.delta-x : e.delta-y) / 1px * (e.modifiers.shift ? 0.2 : 1));
+                accept
+            }
+        }
+        Timer {
+            interval: 550ms;
+            // only after the pointer really moved over the knob: a window opening under a resting cursor showed
+            // the tip by itself (browsers send no hover until the mouse moves)
+            running: ta.has-hover && root.pointer-moved && !ta.pressed;
+            triggered => { root.show-tip(dial.absolute-position.x + dial.width / 2, dial.absolute-position.y); }
+        }
+    }
+    // label: the name, or the value while hovered / dragged
+    label := Rectangle {
+        visible: root.label-shown;
+        y: 65px;
+        height: 18px;
+        opacity: root.k.idle ? 0.55 : 1;
+        Text {
+            width: parent.width;
+            y: (parent.height - self.height) / 2 + (root.show-value ? -5px : 0px);
+            horizontal-alignment: center;
+            text: root.k.name;
+            font-size: 11.2px;
+            font-weight: 600;
+            color: root.k.changed ? #ffffff : #9aa6bd;
+            opacity: root.show-value ? 0 : 1;
+            animate opacity { duration: 160ms; }
+            animate y { duration: 220ms; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+        }
+        Text {
+            width: parent.width;
+            y: (parent.height - self.height) / 2 + (root.show-value ? 0px : 5px);
+            horizontal-alignment: center;
+            text: root.k.value;
+            font-family: Theme.body;
+            font-size: 11.2px;
+            font-weight: 600;
+            color: root.k.hot ? #ffb36b : root.k.color;
+            opacity: root.show-value && !root.editing ? 1 : 0;
+            animate opacity { duration: 160ms; }
+            animate y { duration: 220ms; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+        }
+        la := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: MouseCursor.text;
+            double-clicked => {
+                root.editing = true;
+                input.text = root.k.value;
+                input.focus();
+                input.select-all();
+            }
+        }
+        if root.editing : Rectangle {
+            x: 2px;
+            width: parent.width - 4px;
+            border-radius: 7px;
+            background: #0f0c1c;
+            border-width: 1px;
+            border-color: root.k.color;
+        }
+        input := TextInput {
+            x: 4px;
+            width: parent.width - 8px;
+            visible: root.editing;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-family: Theme.body;
+            font-size: 11.2px;
+            font-weight: 600;
+            color: #ffffff;
+            single-line: true;
+            accepted => {
+                root.editing = false;
+                root.edit(self.text);
+            }
+            key-pressed(e) => {
+                if e.text == Key.Escape { root.editing = false; return accept; }
+                reject
+            }
+            changed has-focus => {
+                if !self.has-focus && root.editing {
+                    root.editing = false;
+                    root.edit(self.text);
+                }
+            }
+        }
+    }
+}
+
+component GroupBox inherits Rectangle {
+    in property <string> title;
+    in property <string> desc;
+    in property <color> accent;
+    border-radius: 18px;
+    background: #080a1252;
+    border-width: 1px;
+    border-color: #ffffff14;
+    VerticalLayout {
+        padding-top: 12px;
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-bottom: 8px;
+        spacing: 0px;
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-bottom: 8px;
+            spacing: 7px;
+            // the dot on the title's centre line (a y inside a layout is ignored, it sat at the top)
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.accent;
+                    drop-shadow-blur: 8px;
+                    drop-shadow-color: root.accent;
+                }
+            }
+            Text {
+                text: root.title;
+                font-family: Theme.head;
+                font-weight: 700;
+                font-size: 10px;
+                letter-spacing: 1.23px;
+                color: #9aa6bd;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.desc;
+            font-size: 10.88px;
+            color: #9aa6bd;
+            opacity: 0.75;
+        }
+        Rectangle { height: 2px; }
+        HorizontalLayout {
+            alignment: space-around;
+            @children
+        }
+    }
+}
+
+// .chip (presets)
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> dashed;
+    in property <bool> enabled: true;
+    in property <bool> chevron;
+    in property <bool> chevron-up;
+    callback clicked();
+    height: 33px;
+    width: measure.preferred-width + 28px + (root.chevron ? 12px : 0px);
+    opacity: root.enabled ? 1 : 0.4;
+    property <float> s: ta.pressed && root.enabled ? 0.9 : 1;
+    animate s { duration: ta.pressed ? 70ms : 450ms; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+    measure := Text { visible: false; text: root.label; font-size: 12.16px; font-weight: 600; }
+    Rectangle {
+        width: root.width * root.s;
+        height: root.height * root.s;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: self.height / 2;
+        background: root.active ? transparent : #0f0c1c59;
+        if root.active: BrandFill { width: parent.width; height: parent.height; radius: parent.height / 2; }
+        border-width: 1px;
+        border-color: root.active ? transparent : (ta.has-hover && root.enabled) ? #b083ff : root.dashed ? #ffffff1a : #ffffff24;
+        animate border-color { duration: 150ms; }
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 4px;
+        Text {
+            vertical-alignment: center;
+            text: root.label;
+            font-size: 12.16px * root.s;
+            font-weight: 600;
+            color: root.active ? #04101c : (ta.has-hover && root.enabled) ? #ffffff : #9aa6bd;
+            animate color { duration: 150ms; }
+        }
+        if root.chevron : Path {
+            y: (parent.height - 5px) / 2;
+            width: 8px;
+            height: 5px;
+            viewbox-width: 8;
+            viewbox-height: 5;
+            commands: root.chevron-up ? "M 1 4 L 4 1 L 7 4" : "M 1 1 L 4 4 L 7 1";
+            stroke: root.active ? #04101c : (ta.has-hover && root.enabled) ? #ffffff : #9aa6bd;
+            animate stroke { duration: 150ms; }
+            stroke-width: 1.4px;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+}
+
+// ── Parametric EQ (web .eq-panel, PEQ2 style) ──
+
+export struct EqTick {
+    // position 0..1 along the plot (x) or down the plot (y)
+    pos: float,
+    pos2: float,
+    label: string,
+    focus: bool,
+}
+
+export struct EqCurve {
+    path: string,
+    fill: string,
+    color: color,
+    strong: bool,
+    on: bool,
+}
+
+export struct EqPoint {
+    x: float,
+    y: float,
+    color: color,
+    label: string,
+    selected: bool,
+    focus: bool,
+    dragging: bool,
+    live: bool,
+}
+
+export struct EqCol {
+    color: color,
+    icon: string,
+    // fader thumb 0 (top, +18 dB) .. 1 (bottom); the gain it shows in dB
+    pos: float,
+    db: float,
+    fader-idle: bool,
+    freq: KnobData,
+    q: KnobData,
+    on: bool,
+    selected: bool,
+}
+
+export struct EqMenuItem {
+    name: string,
+    icon: string,
+    active: bool,
+}
+
+// the shape button above a fader
+component EqTypeBtn inherits Rectangle {
+    in property <string> icon;
+    in property <color> accent;
+    callback clicked();
+    width: 32px;
+    height: 26px;
+    property <float> s: ta.pressed ? 0.88 : 1;
+    animate s { duration: ta.pressed ? 70ms : 450ms; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+    Rectangle {
+        width: root.width * root.s;
+        height: root.height * root.s;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 8px;
+        background: ta.has-hover ? root.accent.with-alpha(0.18) : #0f0c1c59;
+        border-width: 1px;
+        border-color: root.accent.with-alpha(0.45);
+        animate background { duration: 150ms; }
+    }
+    Path {
+        x: (root.width - 18px * root.s) / 2;
+        y: (root.height - 18px * root.s) / 2;
+        width: 18px * root.s;
+        height: 18px * root.s;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon;
+        stroke: root.accent;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+    }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
+// .fader: drag anywhere on it (up = more), Shift = fine, double-click = 0 dB, wheel
+component EqFader inherits Rectangle {
+    in property <float> pos;
+    in property <float> db;
+    in property <color> accent;
+    in property <bool> idle;
+    callback drag(float);
+    callback reset();
+    callback wheel(float);
+    width: 32px;
+    height: 168px;
+    opacity: root.idle ? 0.35 : 1;
+    property <length> span: self.height - 18px;
+    property <float> anchor;
+    track := Rectangle {
+        x: (parent.width - 4px) / 2;
+        y: 9px;
+        width: 4px;
+        height: root.span;
+        border-radius: 2px;
+        background: #ffffff14;
+        Rectangle {
+            x: -7px;
+            y: parent.height / 2;
+            width: parent.width + 14px;
+            height: 1px;
+            background: #ffffff47;
+        }
+        Rectangle {
+            y: parent.height * min(root.pos, 0.5);
+            height: parent.height * abs(root.pos - 0.5);
+            border-radius: 2px;
+            background: root.accent;
+            drop-shadow-blur: 8px;
+            drop-shadow-color: root.accent;
+        }
+    }
+    thumb := Rectangle {
+        property <float> sx: ta.pressed ? 1.14 : 1;
+        property <float> sy: ta.pressed ? 0.86 : 1;
+        animate sx, sy { duration: ta.pressed ? 80ms : 450ms; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+        width: 26px * self.sx;
+        height: 15px * self.sy;
+        x: (parent.width - self.width) / 2;
+        y: 9px + root.span * root.pos - self.height / 2;
+        border-radius: 5px;
+        background: @linear-gradient(180deg, #414959 0%, #171a23 100%);
+        border-width: 1px;
+        border-color: ta.has-hover ? root.accent : #ffffff33;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000099;
+        Rectangle {
+            x: 4px;
+            y: (parent.height - 2px) / 2;
+            width: parent.width - 8px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.accent;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.ns-resize;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.anchor = root.db;
+            } else if e.kind == PointerEventKind.move && self.pressed {
+                root.drag(root.anchor - (self.mouse-y - self.pressed-y) / root.span * 36 * (e.modifiers.shift ? 0.2 : 1));
+            }
+        }
+        double-clicked => { root.reset(); }
+        scroll-event(e) => {
+            if WheelLatch.on { return reject; }
+            root.wheel(e.delta-y > 0 ? (e.modifiers.shift ? 0.1 : 0.5) : (e.modifiers.shift ? -0.1 : -0.5));
+            accept
+        }
+    }
+}
+
+component EqLabel inherits Text {
+    font-family: Theme.body;
+    font-weight: 700;
+    font-size: 8.3px;
+    letter-spacing: 0.5px;
+    color: #9aa6bd;
+    opacity: 0.7;
+    horizontal-alignment: right;
+    vertical-alignment: center;
+}
+
+export struct TourRect {
+    on: bool,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+}
+
+// .tour-actions button: 8 x 13 px padding, radius 10 px; Next = the accent gradient, Skip = plain text
+component TourBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> plain;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: t.preferred-width + 26px;
+    height: t.preferred-height + 16px;
+    border-radius: 10px;
+    background: root.primary ? @linear-gradient(135deg, #00e6bd 0%, #8455ff 100%) : root.plain ? transparent : #0f0c1c59;
+    border-width: root.primary || root.plain ? 0px : 1px;
+    border-color: #ffffff24;
+    opacity: root.enabled ? (ta.pressed ? 0.8 : 1) : 0.35;
+    animate opacity { duration: 120ms; }
+    t := Text {
+        x: root.plain ? 2px : 13px;
+        text: root.label;
+        font-size: 12.16px;
+        font-weight: 600;
+        color: root.primary ? #04101c : #9aa6bd;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export global Deck {
+    in-out property <bool> eq-bands-open;
+    // TVIMP: the playing track keeps its own sound
+    in property <bool> sound-scope-track;
+    callback set-sound-scope(bool);
+    in property <string> file-name;
+    in property <string> track-title;
+    in property <string> track-font: "Quicksand";
+    in property <string> meta;
+    in property <string> elapsed: "0:00";
+    in property <string> remaining: "-0:00";
+    in property <float> progress;
+    in property <bool> ready;
+    in property <bool> playing;
+    in property <bool> muted;
+    in property <bool> looping;
+    in property <bool> vis-on: true;
+    in property <bool> norm-available;
+    in property <bool> norm-on: true;
+    in property <bool> bit-perfect-mode;
+    in property <bool> local;
+    in property <int> fidelity;
+    in property <string> output-line;
+    in property <string> fidelity-text;
+    in property <bool> exclusive: true;
+    in property <bool> release-on-pause: true;
+    in property <string> status;
+    in property <bool> status-error;
+    in property <string> toast;
+    in property <angle> disc-angle;
+    in property <float> disc-scale: 1;
+    in property <image> vis-frame;
+    in-out property <bool> menu-open;
+    in-out property <length> wheel-dy;
+    in-out property <bool> wheel-smooth;
+    in property <bool> smooth-scroll: true;
+    callback play-pause();
+    callback restart();
+    callback stop();
+    callback toggle-mute();
+    callback toggle-loop();
+    callback toggle-vis();
+    callback download();
+    callback open-eq();
+    callback toggle-norm();
+    callback toggle-bit-perfect();
+    callback seek(float);
+    callback seek-by(float);
+    callback resized();
+    callback select-device(int);
+    callback set-exclusive(bool);
+    callback set-release-on-pause(bool);
+    callback open-menu();
+    callback back();
+    callback key(string, bool, bool) -> bool;
+    in property <[KnobData]> knobs;
+    // the main volume as a knob (the same value as the slider in the player bar)
+    in property <KnobData> main-volume;
+    callback main-volume-set(float);
+    callback main-volume-wheel(float);
+    in property <[PresetChip]> preset-quick;
+    in property <[PresetLine]> preset-lines;
+    in property <bool> presets-open;
+    in property <string> preset-more-label: "More";
+    in property <bool> hw-volume;
+    in-out property <bool> tip-on;
+    in-out property <int> tip-index;
+    in-out property <KnobData> tip-data;
+    in-out property <length> tip-x;
+    in-out property <length> tip-y;
+    callback knob-drag(int, float);
+    callback knob-reset(int);
+    callback knob-wheel(int, float);
+    callback knob-edit(int, string);
+    callback apply-preset(int);
+    callback toggle-presets(bool);
+    callback show-knob-tip(int, length, length);
+    in-out property <bool> eq-open;
+    in property <bool> eq-bypass;
+    in property <bool> eq-active;
+    in property <string> eq-total;
+    in property <float> eq-vw: 600;
+    in property <float> eq-vh: 260;
+    in property <string> eq-spectrum;
+    in property <[EqCurve]> eq-curves;
+    in property <[EqPoint]> eq-points;
+    in property <[EqCol]> eq-cols;
+    in property <[EqTick]> eq-notes;
+    in property <[EqTick]> eq-ranges;
+    in property <[EqTick]> eq-db;
+    in property <[EqTick]> eq-hz;
+    in property <string> eq-readout;
+    in property <float> eq-readout-x;
+    in property <float> eq-readout-y;
+    in property <color> eq-readout-color;
+    in property <bool> eq-hovering;
+    in property <[PresetChip]> eq-quick;
+    in property <[PresetLine]> eq-lines;
+    in property <bool> eq-presets-open;
+    in property <string> eq-more-label: "More";
+    in-out property <bool> eq-menu-open;
+    in-out property <length> eq-menu-x;
+    in-out property <length> eq-menu-y;
+    in property <color> eq-menu-color;
+    in property <[EqMenuItem]> eq-menu-items;
+    callback eq-close();
+    callback eq-toggle-bypass();
+    callback eq-preset(int);
+    callback eq-toggle-presets(bool);
+    callback eq-pointer(int, length, length, length, length, bool);
+    callback eq-wheel(length, length, length, length, float, bool) -> bool;
+    callback eq-type-menu(int, length, length);
+    callback eq-menu-pick(int);
+    callback eq-fader(int, float);
+    callback eq-knob(int, int, float);
+    callback eq-knob-reset(int, int);
+    callback eq-show-tip(int, int, length, length);
+    callback eq-col-hover(int, bool);
+    callback eq-plot-size(length, length);
+}
+
+export component SoundRack inherits Rectangle {
+            height: rack-col.preferred-height;
+            border-radius: 24px;
+            background: #10131bb8;
+            border-width: 1px;
+            border-color: #ffffff24;
+            // no shadow: the full screen panel scrolls inside a clip, which cut the shadow into a dark band
+            rack-col := VerticalLayout {
+                padding-top: 20px;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-bottom: 22px;
+                spacing: 0px;
+                HorizontalLayout {
+                    height: 30px;
+                    Text {
+                        vertical-alignment: center;
+                        text: "SOUND";
+                        font-family: Theme.head;
+                        font-weight: 700;
+                        font-size: 13.12px;
+                        letter-spacing: 1.5744px;
+                        color: #9aa6bd;
+                    }
+                    Rectangle { }
+                    RoundBtn {
+                        size: 30px;
+                        icon-size: 14px;
+                        enabled: !Deck.bit-perfect-mode;
+                        icon: @image-url("../../../assets/img/audio/reset.svg");
+                        tip: "Reset all sound controls";
+                        clicked => { Deck.apply-preset(0); }
+                    }
+                }
+                Rectangle { height: 12px; }
+                if Deck.bit-perfect-mode : VerticalLayout {
+                    padding-bottom: 12px;
+                    Text {
+                        text: "Bit-perfect mode is on: the effects, the EQ, normalization and the volume are bypassed, the device gets the file's own samples.";
+                        wrap: word-wrap;
+                        font-size: 12.5px;
+                        color: #9aa6bd;
+                    }
+                }
+                presets := VerticalLayout {
+                    if !Deck.presets-open : HorizontalLayout {
+                        padding-left: 2px;
+                        padding-top: 2px;
+                        spacing: 6px;
+                        alignment: start;
+                        for c in Deck.preset-quick : Chip {
+                            label: c.name;
+                            active: c.active;
+                            enabled: !Deck.bit-perfect-mode;
+                            clicked => { Deck.apply-preset(c.index); }
+                        }
+                        Chip {
+                            label: Deck.preset-more-label;
+                            active: Deck.preset-more-label != "More";
+                            dashed: true;
+                            chevron: true;
+                            enabled: !Deck.bit-perfect-mode;
+                            clicked => { Deck.toggle-presets(true); }
+                        }
+                    }
+                    if Deck.presets-open : VerticalLayout {
+                        padding-left: 2px;
+                        padding-top: 2px;
+                        spacing: 7px;
+                        for line in Deck.preset-lines : HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            if line.indent : Rectangle {
+                                Text {
+                                    text: line.cat;
+                                    font-family: Theme.body;
+                                    font-weight: 700;
+                                    font-size: 9.6px;
+                                    letter-spacing: 0.768px;
+                                    color: #9aa6bd;
+                                    opacity: 0.7;
+                                }
+                            }
+                            for c in line.chips : Chip {
+                                label: c.name;
+                                active: c.active;
+                                enabled: !Deck.bit-perfect-mode;
+                                clicked => { Deck.apply-preset(c.index); }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            Chip {
+                                label: "Less";
+                                dashed: true;
+                                chevron: true;
+                                chevron-up: true;
+                                clicked => { Deck.toggle-presets(false); }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 16px; }
+                groups := VerticalLayout {
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        GroupBox {
+                            title: "MASTER";
+                            desc: "Tone and loudness";
+                            accent: #ff8fd0;
+                            k0 := Knob {
+                                k: Deck.knobs[0];
+                                enabled: !Deck.bit-perfect-mode;
+                                drag(v) => { Deck.knob-drag(0, v); }
+                                reset => { Deck.knob-reset(0); }
+                                wheel(d) => { Deck.knob-wheel(0, d); }
+                                edit(t) => { Deck.knob-edit(0, t); }
+                                show-tip(x, y) => { Deck.show-knob-tip(0, x, y); }
+                                hide-tip => { Deck.tip-on = false; }
+                            }
+                            Knob {
+                                k: Deck.main-volume;
+                                drag(v) => { Deck.main-volume-set(v); }
+                                reset => { Deck.main-volume-set(1.0); }
+                                wheel(d) => { Deck.main-volume-wheel(d); }
+                                hide-tip => { Deck.tip-on = false; }
+                            }
+                            Knob {
+                                k: Deck.knobs[1];
+                                enabled: !Deck.bit-perfect-mode || Deck.hw-volume;
+                                drag(v) => { Deck.knob-drag(1, v); }
+                                reset => { Deck.knob-reset(1); }
+                                wheel(d) => { Deck.knob-wheel(1, d); }
+                                edit(t) => { Deck.knob-edit(1, t); }
+                                show-tip(x, y) => { Deck.show-knob-tip(1, x, y); }
+                                hide-tip => { Deck.tip-on = false; }
+                            }
+                        }
+                        GroupBox {
+                            title: "SPEED & PITCH";
+                            desc: "How fast, and how high";
+                            accent: #2fffc4;
+                            ktempo := Knob {
+                                k: Deck.knobs[2];
+                                enabled: !Deck.bit-perfect-mode;
+                                drag(v) => { Deck.knob-drag(2, v); }
+                                reset => { Deck.knob-reset(2); }
+                                wheel(d) => { Deck.knob-wheel(2, d); }
+                                edit(t) => { Deck.knob-edit(2, t); }
+                                show-tip(x, y) => { Deck.show-knob-tip(2, x, y); }
+                                hide-tip => { Deck.tip-on = false; }
+                            }
+                            Knob {
+                                k: Deck.knobs[3];
+                                enabled: !Deck.bit-perfect-mode;
+                                drag(v) => { Deck.knob-drag(3, v); }
+                                reset => { Deck.knob-reset(3); }
+                                wheel(d) => { Deck.knob-wheel(3, d); }
+                                edit(t) => { Deck.knob-edit(3, t); }
+                                show-tip(x, y) => { Deck.show-knob-tip(3, x, y); }
+                                hide-tip => { Deck.tip-on = false; }
+                            }
+                            knc := Knob {
+                                k: Deck.knobs[4];
+                                enabled: !Deck.bit-perfect-mode;
+                                drag(v) => { Deck.knob-drag(4, v); }
+                                reset => { Deck.knob-reset(4); }
+                                wheel(d) => { Deck.knob-wheel(4, d); }
+                                edit(t) => { Deck.knob-edit(4, t); }
+                                show-tip(x, y) => { Deck.show-knob-tip(4, x, y); }
+                                hide-tip => { Deck.tip-on = false; }
+                            }
+                        }
+                    }
+                    GroupBox {
+                        title: "SPACE";
+                        desc: "Room and echoes (the bass stays dry)";
+                        accent: #b083ff;
+                        Knob {
+                            k: Deck.knobs[5];
+                            enabled: !Deck.bit-perfect-mode;
+                            drag(v) => { Deck.knob-drag(5, v); }
+                            reset => { Deck.knob-reset(5); }
+                            wheel(d) => { Deck.knob-wheel(5, d); }
+                            edit(t) => { Deck.knob-edit(5, t); }
+                            show-tip(x, y) => { Deck.show-knob-tip(5, x, y); }
+                            hide-tip => { Deck.tip-on = false; }
+                        }
+                        Knob {
+                            k: Deck.knobs[6];
+                            enabled: !Deck.bit-perfect-mode;
+                            drag(v) => { Deck.knob-drag(6, v); }
+                            reset => { Deck.knob-reset(6); }
+                            wheel(d) => { Deck.knob-wheel(6, d); }
+                            edit(t) => { Deck.knob-edit(6, t); }
+                            show-tip(x, y) => { Deck.show-knob-tip(6, x, y); }
+                            hide-tip => { Deck.tip-on = false; }
+                        }
+                        Knob {
+                            k: Deck.knobs[7];
+                            enabled: !Deck.bit-perfect-mode;
+                            drag(v) => { Deck.knob-drag(7, v); }
+                            reset => { Deck.knob-reset(7); }
+                            wheel(d) => { Deck.knob-wheel(7, d); }
+                            edit(t) => { Deck.knob-edit(7, t); }
+                            show-tip(x, y) => { Deck.show-knob-tip(7, x, y); }
+                            hide-tip => { Deck.tip-on = false; }
+                        }
+                        Knob {
+                            k: Deck.knobs[8];
+                            enabled: !Deck.bit-perfect-mode;
+                            drag(v) => { Deck.knob-drag(8, v); }
+                            reset => { Deck.knob-reset(8); }
+                            wheel(d) => { Deck.knob-wheel(8, d); }
+                            edit(t) => { Deck.knob-edit(8, t); }
+                            show-tip(x, y) => { Deck.show-knob-tip(8, x, y); }
+                            hide-tip => { Deck.tip-on = false; }
+                        }
+                        Knob {
+                            k: Deck.knobs[9];
+                            enabled: !Deck.bit-perfect-mode;
+                            drag(v) => { Deck.knob-drag(9, v); }
+                            reset => { Deck.knob-reset(9); }
+                            wheel(d) => { Deck.knob-wheel(9, d); }
+                            edit(t) => { Deck.knob-edit(9, t); }
+                            show-tip(x, y) => { Deck.show-knob-tip(9, x, y); }
+                            hide-tip => { Deck.tip-on = false; }
+                        }
+                    }
+                    GroupBox {
+                        title: "STEREO";
+                        desc: "Width and spin (the bass stays centred)";
+                        accent: #6ea8ff;
+                        Knob {
+                            k: Deck.knobs[10];
+                            enabled: !Deck.bit-perfect-mode;
+                            drag(v) => { Deck.knob-drag(10, v); }
+                            reset => { Deck.knob-reset(10); }
+                            wheel(d) => { Deck.knob-wheel(10, d); }
+                            edit(t) => { Deck.knob-edit(10, t); }
+                            show-tip(x, y) => { Deck.show-knob-tip(10, x, y); }
+                            hide-tip => { Deck.tip-on = false; }
+                        }
+                        Knob {
+                            k: Deck.knobs[11];
+                            enabled: !Deck.bit-perfect-mode;
+                            drag(v) => { Deck.knob-drag(11, v); }
+                            reset => { Deck.knob-reset(11); }
+                            wheel(d) => { Deck.knob-wheel(11, d); }
+                            edit(t) => { Deck.knob-edit(11, t); }
+                            show-tip(x, y) => { Deck.show-knob-tip(11, x, y); }
+                            hide-tip => { Deck.tip-on = false; }
+                        }
+                    }
+                }
+            }
+        }
+
+export component EqCard inherits Rectangle {
+            height: eqcol.preferred-height;
+            border-radius: 24px;
+            background: #10131bf5;
+            border-width: 1px;
+            border-color: #ffffff24;
+            // no shadow: the full screen panel scrolls inside a clip, which cut the shadow into a dark band
+            TouchArea { }
+            eqcol := VerticalLayout {
+                padding-top: 16px;
+                padding-left: 18px;
+                padding-right: 18px;
+                padding-bottom: 18px;
+                spacing: 0px;
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 8px;
+                    Text {
+                        vertical-alignment: center;
+                        text: "PARAMETRIC EQ";
+                        font-family: Theme.head;
+                        font-weight: 700;
+                        font-size: 13.12px;
+                        letter-spacing: 1.5744px;
+                        color: #9aa6bd;
+                    }
+                    Rectangle { }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: bt.preferred-width + 28px;
+                            height: 30px;
+                            border-radius: 15px;
+                            background: Deck.eq-bypass ? #ffd866 : #0f0c1c59;
+                            border-width: 1px;
+                            border-color: Deck.eq-bypass ? transparent : (bta.has-hover ? #b083ff : #ffffff24);
+                            animate background, border-color { duration: 150ms; }
+                            bt := Text {
+                                x: 14px;
+                                y: (parent.height - self.height) / 2;
+                                text: "Bypass";
+                                font-size: 12.16px;
+                                font-weight: 600;
+                                color: Deck.eq-bypass ? #1a1405 : (bta.has-hover ? #ffffff : #9aa6bd);
+                            }
+                            bta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { Deck.eq-toggle-bypass(); } }
+                        }
+                    }
+                    RoundBtn {
+                        size: 30px;
+                        icon-size: 14px;
+                        icon: @image-url("../../../assets/img/audio/reset.svg");
+                        tip: "Reset all bands";
+                        clicked => { Deck.eq-preset(0); }
+                    }
+                    // TVIMP: the EQ is inline; "Bands" opens the per-band faders and knobs
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: bands-t.preferred-width + 28px;
+                            height: 30px;
+                            border-radius: 15px;
+                            background: Deck.eq-bands-open ? #ffffff1a : (bands-ta.has-hover ? #ffffff10 : #0f0c1c59);
+                            border-width: 1px;
+                            border-color: Deck.eq-bands-open ? #ffffff40 : #ffffff24;
+                            animate background { duration: 150ms; }
+                            bands-t := Text {
+                                text: Deck.eq-bands-open ? "Hide bands" : "Bands";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Deck.eq-bands-open ? #ffffff : #9aa6bd;
+                            }
+                            bands-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { Deck.eq-bands-open = !Deck.eq-bands-open; } }
+                        }
+                    }
+                }
+                Rectangle { height: 10px; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    // the graph
+                    graph := Rectangle {
+                        min-height: 317px;
+                        border-radius: 14px;
+                        background: #00000061;
+                        border-width: 1px;
+                        border-color: #ffffff24;
+                        clip: true;
+                        property <length> pl: 34px;
+                        property <length> pr: 10px;
+                        property <length> pt: 34px;
+                        property <length> pb: 22px;
+                        property <length> pw: self.width - self.pl - self.pr;
+                        property <length> ph: self.height - self.pt - self.pb;
+                        changed pw => { Deck.eq-plot-size(self.pw, self.ph); }
+                        changed ph => { Deck.eq-plot-size(self.pw, self.ph); }
+                        init => { Deck.eq-plot-size(self.pw, self.ph); }
+                        // ruler: C1..C9, then the named ranges
+                        for t in Deck.eq-notes : Text {
+                            x: graph.pl + graph.pw * t.pos - 10px;
+                            width: 20px;
+                            y: 2px;
+                            horizontal-alignment: center;
+                            text: t.label;
+                            font-family: Theme.body;
+                            font-weight: 600;
+                            font-size: 8.5px;
+                            color: #ffffff47;
+                        }
+                        for t[i] in Deck.eq-ranges : Rectangle {
+                            x: graph.pl + graph.pw * t.pos + 1px;
+                            width: graph.pw * (t.pos2 - t.pos) - 2px;
+                            y: 14px;
+                            height: 13px;
+                            background: t.focus ? #2fffc429 : (mod(i, 2) == 1 ? #ffffff09 : #ffffff0f);
+                            if self.width > 24px : Text {
+                                width: parent.width;
+                                y: (parent.height - self.height) / 2;
+                                horizontal-alignment: center;
+                                text: t.label;
+                                font-family: Theme.body;
+                                font-weight: 700;
+                                font-size: 8px;
+                                color: t.focus ? #2fffc4 : #ffffff6b;
+                            }
+                        }
+                        // grid
+                        for t in Deck.eq-db : Rectangle {
+                            x: graph.pl;
+                            width: graph.pw;
+                            y: graph.pt + graph.ph * t.pos;
+                            height: 1px;
+                            background: t.focus ? #2fffc447 : #ffffff0f;
+                            Text {
+                                x: -32px;
+                                width: 26px;
+                                y: -6px;
+                                horizontal-alignment: right;
+                                text: t.label;
+                                font-family: Theme.body;
+                                font-weight: 600;
+                                font-size: 9px;
+                                color: #ffffff52;
+                            }
+                        }
+                        for t in Deck.eq-hz : Rectangle {
+                            x: graph.pl + graph.pw * t.pos;
+                            width: 1px;
+                            y: graph.pt;
+                            height: graph.ph;
+                            background: #ffffff0d;
+                            Text {
+                                x: clamp(-15px, graph.pl + 8px - parent.x - 15px, graph.width - graph.pr - 10px - parent.x - 15px);
+                                width: 30px;
+                                y: parent.height + 9px;
+                                horizontal-alignment: center;
+                                text: t.label;
+                                font-family: Theme.body;
+                                font-weight: 600;
+                                font-size: 9px;
+                                color: #ffffff52;
+                            }
+                        }
+                        // live spectrum (after the EQ)
+                        if Deck.eq-spectrum != "" : Path {
+                            x: graph.pl;
+                            y: graph.pt;
+                            width: graph.pw;
+                            height: graph.ph;
+                            viewbox-width: Deck.eq-vw;
+                            viewbox-height: Deck.eq-vh;
+                            commands: Deck.eq-spectrum;
+                            fill: @linear-gradient(180deg, #2fffc44d 0%, #8455ff0a 100%);
+                        }
+                        // each band: the selected / hovered one filled and outlined, the rest faint
+                        for c in Deck.eq-curves : Rectangle {
+                            x: graph.pl;
+                            y: graph.pt;
+                            width: graph.pw;
+                            height: graph.ph;
+                            if c.on && c.strong : Path {
+                                width: parent.width;
+                                height: parent.height;
+                                viewbox-width: Deck.eq-vw;
+                                viewbox-height: Deck.eq-vh;
+                                commands: c.fill;
+                                fill: c.color.with-alpha(0.16);
+                            }
+                            if c.on : Path {
+                                width: parent.width;
+                                height: parent.height;
+                                viewbox-width: Deck.eq-vw;
+                                viewbox-height: Deck.eq-vh;
+                                commands: c.path;
+                                stroke: c.color.with-alpha(c.strong ? 0.9 : 0.3);
+                                stroke-width: c.strong ? 1.6px : 1px;
+                            }
+                        }
+                        // the total response (a soft teal glow under a white line)
+                        Path {
+                            x: graph.pl;
+                            y: graph.pt;
+                            width: graph.pw;
+                            height: graph.ph;
+                            viewbox-width: Deck.eq-vw;
+                            viewbox-height: Deck.eq-vh;
+                            commands: Deck.eq-total;
+                            stroke: Deck.eq-bypass ? transparent : #2fffc433;
+                            stroke-width: 7px;
+                        }
+                        Path {
+                            x: graph.pl;
+                            y: graph.pt;
+                            width: graph.pw;
+                            height: graph.ph;
+                            viewbox-width: Deck.eq-vw;
+                            viewbox-height: Deck.eq-vh;
+                            commands: Deck.eq-total;
+                            stroke: Deck.eq-bypass ? #ffffff59 : #ffffff;
+                            stroke-width: 2.4px;
+                        }
+                        // points
+                        for p in Deck.eq-points : Rectangle {
+                            property <float> sc: p.dragging ? 1.3 : (p.focus ? 1.18 : 1);
+                            animate sc { duration: 220ms; easing: cubic-bezier(0.34, 1.7, 0.5, 1); }
+                            x: graph.pl + graph.pw * p.x;
+                            y: graph.pt + graph.ph * p.y;
+                            width: 0px;
+                            height: 0px;
+                            if p.selected : Rectangle {
+                                x: -21px * parent.sc;
+                                y: -21px * parent.sc;
+                                width: 42px * parent.sc;
+                                height: self.width;
+                                border-radius: self.width / 2;
+                                background: p.color.with-alpha(0.08);
+                            }
+                            if p.selected : Rectangle {
+                                x: -15px * parent.sc;
+                                y: -15px * parent.sc;
+                                width: 30px * parent.sc;
+                                height: self.width;
+                                border-radius: self.width / 2;
+                                border-width: 2px;
+                                border-color: p.color.with-alpha(0.35);
+                            }
+                            Rectangle {
+                                x: -10px * parent.sc;
+                                y: -10px * parent.sc;
+                                width: 20px * parent.sc;
+                                height: self.width;
+                                border-radius: self.width / 2;
+                                background: #080a10bf;
+                                Rectangle {
+                                    border-radius: self.width / 2;
+                                    background: p.color.with-alpha(p.live ? (p.selected ? 0.45 : 0.25) : 0.06);
+                                    border-width: p.live ? 2px : 1.4px;
+                                    border-color: p.live ? p.color : p.color.with-alpha(0.5);
+                                }
+                                Text {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    text: p.label;
+                                    font-family: Theme.body;
+                                    font-weight: 700;
+                                    font-size: 10px;
+                                    color: p.live ? #ffffff : p.color;
+                                }
+                            }
+                        }
+                        // value box over the point being dragged / hovered
+                        if Deck.eq-readout != "" : Rectangle {
+                            width: rt.preferred-width + 14px;
+                            height: 20px;
+                            x: clamp(graph.pl + graph.pw * Deck.eq-readout-x - self.width / 2, graph.pl, graph.width - graph.pr - self.width);
+                            y: graph.pt + graph.ph * Deck.eq-readout-y - 38px < graph.pt ? graph.pt + graph.ph * Deck.eq-readout-y + 28px : graph.pt + graph.ph * Deck.eq-readout-y - 38px;
+                            border-radius: 6px;
+                            background: #080a10eb;
+                            border-width: 1px;
+                            border-color: Deck.eq-readout-color;
+                            rt := Text {
+                                x: 7px;
+                                y: (parent.height - self.height) / 2;
+                                text: Deck.eq-readout;
+                                font-family: Theme.body;
+                                font-weight: 700;
+                                font-size: 10px;
+                                color: #ffffff;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: Deck.eq-hovering ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab) : MouseCursor.default;
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down {
+                                    Deck.eq-menu-x = graph.absolute-position.x + self.mouse-x;
+                                    Deck.eq-menu-y = graph.absolute-position.y + self.mouse-y;
+                                    Deck.eq-pointer(e.button == PointerEventButton.right ? 3 : 0, self.mouse-x - graph.pl, self.mouse-y - graph.pt, graph.pw, graph.ph, e.modifiers.shift);
+                                } else if e.kind == PointerEventKind.move {
+                                    Deck.eq-pointer(1, self.mouse-x - graph.pl, self.mouse-y - graph.pt, graph.pw, graph.ph, e.modifiers.shift);
+                                } else if e.kind == PointerEventKind.up {
+                                    Deck.eq-pointer(2, self.mouse-x - graph.pl, self.mouse-y - graph.pt, graph.pw, graph.ph, e.modifiers.shift);
+                                }
+                            }
+                            double-clicked => { Deck.eq-pointer(4, self.mouse-x - graph.pl, self.mouse-y - graph.pt, graph.pw, graph.ph, false); }
+                            scroll-event(e) => {
+                                if WheelLatch.on { return reject; }
+                                if Deck.eq-wheel(self.mouse-x - graph.pl, self.mouse-y - graph.pt, graph.pw, graph.ph, e.delta-y / 1px, e.modifiers.shift) { return accept; }
+                                reject
+                            }
+                            changed has-hover => { if !self.has-hover { Deck.eq-pointer(5, 0, 0, graph.pw, graph.ph, false); } }
+                        }
+                    }
+                    // the channel strip (opened with "Bands")
+                    Rectangle {
+                        visible: Deck.eq-bands-open;
+                        width: Deck.eq-bands-open ? strip.preferred-width : 0px;
+                        clip: true;
+                        border-radius: 14px;
+                        background: #080a1252;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+                        strip := HorizontalLayout {
+                            padding: 6px;
+                            spacing: 3px;
+                            VerticalLayout {
+                                padding-top: 5px;
+                                padding-bottom: 4px;
+                                padding-right: 2px;
+                                spacing: 5px;
+                                EqLabel { height: 26px; text: "TYPE"; }
+                                EqLabel { height: 168px; text: "GAIN"; }
+                                VerticalLayout {
+                                    spacing: 1px;
+                                    EqLabel { height: 34px; text: "FREQ"; }
+                                    EqLabel { height: 34px; text: "BW"; }
+                                }
+                                Rectangle { height: 14px; }
+                            }
+                            for c[i] in Deck.eq-cols : Rectangle {
+                                width: 40px;
+                                border-radius: 10px;
+                                background: c.selected ? #ffffff0b : transparent;
+                                border-width: c.selected ? 1px : 0px;
+                                border-color: c.color.with-alpha(0.55);
+                                opacity: c.on ? 1 : 0.5;
+                                animate background, opacity { duration: 200ms; }
+                                // hovering the column highlights its band in the graph; it lies under
+                                // the controls (on top it swallowed every press: faders and knobs did nothing)
+                                TouchArea {
+                                    changed has-hover => { Deck.eq-col-hover(i, self.has-hover); }
+                                }
+                                VerticalLayout {
+                                    padding-top: 5px;
+                                    padding-bottom: 4px;
+                                    spacing: 5px;
+                                    alignment: start;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        EqTypeBtn {
+                                            icon: c.icon;
+                                            accent: c.color;
+                                            clicked => { Deck.eq-type-menu(i, self.absolute-position.x, self.absolute-position.y + self.height + 6px); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        EqFader {
+                                            pos: c.pos;
+                                            db: c.db;
+                                            accent: c.color;
+                                            idle: c.fader-idle;
+                                            drag(v) => { Deck.eq-fader(i, v); }
+                                            reset => { Deck.eq-fader(i, 0); }
+                                            wheel(d) => { Deck.eq-fader(i, c.db + d); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 1px;
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            Knob {
+                                                dial: 30px;
+                                                label-shown: false;
+                                                k: c.freq;
+                                                drag(v) => { Deck.eq-knob(i, 0, v); }
+                                                reset => { Deck.eq-knob-reset(i, 0); }
+                                                wheel(d) => { Deck.eq-knob(i, 0, c.freq.n + d * 0.0011); }
+                                                show-tip(x, y) => { Deck.eq-show-tip(i, 0, x, y); }
+                                                hide-tip => { Deck.tip-on = false; }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            Knob {
+                                                dial: 30px;
+                                                label-shown: false;
+                                                k: c.q;
+                                                drag(v) => { Deck.eq-knob(i, 1, v); }
+                                                reset => { Deck.eq-knob-reset(i, 1); }
+                                                wheel(d) => { Deck.eq-knob(i, 1, c.q.n + d * 0.0011); }
+                                                show-tip(x, y) => { Deck.eq-show-tip(i, 1, x, y); }
+                                                hide-tip => { Deck.tip-on = false; }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        height: 14px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        text: i + 1;
+                                        font-family: Theme.body;
+                                        font-weight: 700;
+                                        font-size: 9.92px;
+                                        color: c.color;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: "Drag a point to set its frequency and gain (Shift: fine). Wheel: width. Right-click: shape. Double-click: reset.";
+                    wrap: word-wrap;
+                    font-size: 10.88px;
+                    color: #9aa6bd;
+                    opacity: 0.8;
+                }
+                Rectangle { height: 10px; }
+                if !Deck.eq-presets-open : HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for c in Deck.eq-quick : Chip {
+                        label: c.name;
+                        active: c.active;
+                        clicked => { Deck.eq-preset(c.index); }
+                    }
+                    Chip {
+                        label: Deck.eq-more-label;
+                        active: Deck.eq-more-label != "More";
+                        dashed: true;
+                        chevron: true;
+                        clicked => { Deck.eq-toggle-presets(true); }
+                    }
+                }
+                if Deck.eq-presets-open : VerticalLayout {
+                    spacing: 7px;
+                    for line in Deck.eq-lines : HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        if line.indent : Rectangle {
+                            width: 46px;
+                            Text {
+                                y: 10px;
+                                text: line.cat;
+                                font-family: Theme.body;
+                                font-weight: 700;
+                                font-size: 9.6px;
+                                letter-spacing: 0.768px;
+                                color: #9aa6bd;
+                                opacity: 0.7;
+                            }
+                        }
+                        for c in line.chips : Chip {
+                            label: c.name;
+                            active: c.active;
+                            clicked => { Deck.eq-preset(c.index); }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        Chip {
+                            label: "Less";
+                            dashed: true;
+                            chevron: true;
+                            chevron-up: true;
+                            clicked => { Deck.eq-toggle-presets(false); }
+                        }
+                    }
+                }
+            }
+        }
+
+export component EqShapeMenu inherits Rectangle {
+        if Deck.eq-menu-open : Rectangle {
+            TouchArea { clicked => { Deck.eq-menu-open = false; } }
+        }
+        if Deck.eq-menu-open : Rectangle {
+            x: clamp(Deck.eq-menu-x, 8px, root.width - self.width - 8px);
+            y: clamp(Deck.eq-menu-y, 8px, root.height - self.height - 8px);
+            width: 170px;
+            height: mcol.preferred-height;
+            border-radius: 12px;
+            background: #0c0e16f5;
+            border-width: 1px;
+            border-color: #ffffff24;
+            drop-shadow-blur: 50px;
+            drop-shadow-offset-y: 18px;
+            drop-shadow-color: #000000d9;
+            Rectangle {
+                x: 6px;
+                width: parent.width - 12px;
+                height: 2px;
+                background: Deck.eq-menu-color;
+            }
+            TouchArea { }
+            mcol := VerticalLayout {
+                padding: 6px;
+                spacing: 0px;
+                for m[mi] in Deck.eq-menu-items : Rectangle {
+                    height: 36px;
+                    border-radius: 8px;
+                    background: ma.has-hover ? #ffffff12 : transparent;
+                    border-width: mi == Deck.eq-menu-items.length - 1 ? 0px : 0px;
+                    if mi == Deck.eq-menu-items.length - 1 : Rectangle {
+                        y: 0px;
+                        height: 1px;
+                        background: #ffffff14;
+                    }
+                    Path {
+                        x: 10px;
+                        y: (parent.height - 20px) / 2;
+                        width: 20px;
+                        height: 20px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: m.icon;
+                        stroke: m.active ? Deck.eq-menu-color : #9aa6bd;
+                        stroke-width: 2px;
+                        stroke-line-cap: round;
+                    }
+                    Text {
+                        x: 40px;
+                        y: (parent.height - self.height) / 2;
+                        text: m.name;
+                        font-size: 12.48px;
+                        color: m.active ? Deck.eq-menu-color : #ffffff;
+                    }
+                    ma := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => {
+                            Deck.eq-menu-open = false;
+                            Deck.eq-menu-pick(mi);
+                        }
+                    }
+                }
+            }
+        }
+}

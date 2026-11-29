@@ -1,0 +1,1131 @@
+//! The player engine: one decoder thread that owns the file and the DSP chain, feeds the device
+//! thread through the ring and handles commands (play / pause / seek / loop / device / sound
+//! controls). Pausing either releases the device (default: other apps get it back) or keeps it open
+//! and plays silence. A seek while playing flushes the ring without reopening the device; the
+//! decoder seeks sample-exactly. The ring is kept ~100 ms full, so a knob is heard right away.
+//! Mono files play as stereo (the same samples on both sides: still bit-perfect, and width / 8D
+//! need two channels).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::decode::{Decoder, SourceFormat};
+use crate::dsp::{Chain, Params};
+use crate::output::{fidelity, DeviceFormat, DeviceInfo, Fidelity, ShareMode};
+use crate::ring::{ring, Producer};
+#[cfg(not(any(windows, target_os = "linux")))]
+use crate::Error;
+
+#[cfg(any(windows, target_os = "linux"))]
+use crate::output::sys::Stream;
+
+/// What happens to the device while paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseBehavior {
+    /// Close the device on pause (exclusive mode would otherwise mute every other app).
+    Release,
+    /// Keep it open and play silence (instant resume).
+    Keep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputSettings {
+    /// `None` = the system default device.
+    pub device: Option<String>,
+    pub mode: ShareMode,
+    pub pause: PauseBehavior,
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self { device: None, mode: ShareMode::Exclusive, pause: PauseBehavior::Release }
+    }
+}
+
+/// Where the sound goes right now (for the indicator).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputStatus {
+    pub device: DeviceInfo,
+    pub format: DeviceFormat,
+    pub mode: ShareMode,
+    pub fidelity: Fidelity,
+    /// Exclusive was asked for but failed; the reason (the stream then runs shared).
+    pub fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Device opened (or reopened after a resume / device change).
+    Output(OutputStatus),
+    /// Device released (paused with `PauseBehavior::Release`, or stopped).
+    Released,
+    Playing(bool),
+    /// The track ended (not sent while looping).
+    Ended,
+    /// The device reached the queued next track (`Player::queue_next`): gapless or crossfaded, no new player.
+    Advanced(u64),
+    Error(String),
+    /// The device went away while playing (its name): playback paused where it was.
+    DeviceLost(String),
+}
+
+pub type EventSink = Box<dyn Fn(Event) + Send>;
+
+/// The track to follow the current one without a gap (or crossfaded over `crossfade_frames`).
+pub struct Next {
+    pub decoder: Decoder,
+    /// The caller's id of this track (comes back in `Event::Advanced`).
+    pub tag: u64,
+    pub crossfade_frames: u64,
+    /// The loudness normalization of this track (dB). The engine switches to it exactly where the track starts
+    /// (after a crossfade, at its end): switching it from outside at the start of a crossfade changed the level of
+    /// the track still fading out.
+    pub norm_db: f64,
+}
+
+enum Cmd {
+    Queue(Option<Box<Next>>),
+    Play,
+    Pause,
+    Seek(u64),
+    SetLoop(bool),
+    SetOutput(OutputSettings),
+    SetDsp(Box<Params>),
+    Quit,
+}
+
+/// Output frame `out` (counted since the last seek) plays source frame `src`; later output frames
+/// advance at `tempo` source frames each.
+#[derive(Debug, Clone, Copy)]
+struct Marker {
+    out: u64,
+    src: u64,
+    tempo: f64,
+    /// Which track these frames belong to (0 = the one the player was created with).
+    track: u64,
+}
+
+/// State read by the UI without asking the decoder thread.
+struct Shared {
+    /// Output frames taken by the device since the last seek / open.
+    consumed: AtomicU64,
+    /// Maps output frames back to the track (tempo changes the ratio).
+    markers: Mutex<VecDeque<Marker>>,
+    playing: AtomicBool,
+    /// The decoder reached the end of the file and everything left is queued.
+    eof: AtomicBool,
+    underruns: AtomicU64,
+    /// Flush handshake: the decoder bumps `epoch`, the device thread clears the ring and stores it in
+    /// `acked`.
+    epoch: AtomicU64,
+    acked: AtomicU64,
+    paused_output: AtomicBool,
+    /// Applied on the device thread so it acts at once.
+    muted: AtomicBool,
+    /// The DSP chain is changing the samples (not bypassed).
+    dsp_active: AtomicBool,
+    /// Length in frames of the track the device plays now (u64::MAX = unknown).
+    total: AtomicU64,
+    /// The last samples handed to the device (mono), for the spectrum and the visualizer. The
+    /// device thread only `try_lock`s it, so the audio never waits for the UI.
+    scope: Mutex<Scope>,
+}
+
+/// Ring of recent mono samples.
+pub struct Scope {
+    buf: Vec<f32>,
+    pos: usize,
+}
+
+const SCOPE_LEN: usize = 16384;
+
+impl Scope {
+    fn push(&mut self, interleaved: &[i32], ch: usize) {
+        for fr in interleaved.chunks_exact(ch) {
+            let m = fr.iter().map(|s| *s as f32).sum::<f32>() / (ch as f32 * 2_147_483_648.0);
+            self.buf[self.pos] = m;
+            self.pos = (self.pos + 1) % SCOPE_LEN;
+        }
+    }
+
+    /// The newest `n` samples, oldest first.
+    fn latest(&self, n: usize) -> Vec<f32> {
+        let n = n.min(SCOPE_LEN);
+        (0..n).map(|i| self.buf[(self.pos + SCOPE_LEN - n + i) % SCOPE_LEN]).collect()
+    }
+}
+
+impl Shared {
+    fn position(&self) -> u64 {
+        let c = self.consumed.load(Ordering::Acquire);
+        let m = self.markers.lock().unwrap();
+        let mk = m.iter().rev().find(|k| k.out <= c).or(m.front()).copied();
+        mk.map_or(0, |k| k.src + (c.saturating_sub(k.out) as f64 * k.tempo) as u64)
+    }
+}
+
+pub struct Player {
+    tx: Sender<Cmd>,
+    shared: Arc<Shared>,
+    info: SourceFormat,
+    total: Option<u64>,
+    thread: Option<JoinHandle<()>>,
+    status: Arc<Mutex<Option<OutputStatus>>>,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Player {
+    /// Takes an opened decoder; nothing plays until `play`.
+    pub fn new(decoder: Decoder, settings: OutputSettings, events: EventSink) -> Player {
+        let info = decoder.info().clone();
+        let total = decoder.total_frames();
+        let shared = Arc::new(Shared {
+            consumed: AtomicU64::new(0),
+            markers: Mutex::new(VecDeque::from([Marker { out: 0, src: 0, tempo: 1.0, track: 0 }])),
+            playing: AtomicBool::new(false),
+            eof: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            acked: AtomicU64::new(0),
+            paused_output: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            dsp_active: AtomicBool::new(false),
+            total: AtomicU64::new(total.unwrap_or(u64::MAX)),
+            scope: Mutex::new(Scope { buf: vec![0.0; SCOPE_LEN], pos: 0 }),
+        });
+        let status = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel();
+        let (sh, st) = (shared.clone(), status.clone());
+        let thread = std::thread::Builder::new()
+            .name("audio-decode".into())
+            .spawn(move || Worker::new(decoder, settings, sh, st, events).run(rx))
+            .ok();
+        Player { tx, shared, info, total, thread, status }
+    }
+
+    pub fn info(&self) -> &SourceFormat {
+        &self.info
+    }
+
+    /// Length of the track the device plays now (changes on `Event::Advanced`).
+    pub fn duration_frames(&self) -> Option<u64> {
+        let t = self.shared.total.load(Ordering::Acquire);
+        if t == u64::MAX {
+            self.total
+        } else {
+            Some(t)
+        }
+    }
+
+    /// Current position in source frames (what the device has been given, mapped back through the
+    /// tempo; WASAPI exclusive adds only its few-millisecond buffer on top).
+    pub fn position(&self) -> u64 {
+        let p = self.shared.position();
+        self.duration_frames().map_or(p, |t| p.min(t))
+    }
+
+    /// The track to follow (replaces an earlier one; `None` clears it). It plays gaplessly when its sample rate and
+    /// channels match, otherwise the engine ends normally and the caller starts it in a new player.
+    pub fn queue_next(&self, next: Option<Next>) {
+        let _ = self.tx.send(Cmd::Queue(next.map(Box::new)));
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Acquire)
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Relaxed)
+    }
+
+    /// The newest `n` mono samples that went to the device (for analysis; silence while paused).
+    pub fn scope(&self, n: usize) -> Vec<f32> {
+        self.shared.scope.lock().map(|s| s.latest(n)).unwrap_or_default()
+    }
+
+    /// The sound controls are changing the samples right now.
+    pub fn dsp_active(&self) -> bool {
+        self.shared.dsp_active.load(Ordering::Acquire)
+    }
+
+    pub fn output(&self) -> Option<OutputStatus> {
+        self.status.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn play(&self) {
+        let _ = self.tx.send(Cmd::Play);
+    }
+
+    pub fn pause(&self) {
+        let _ = self.tx.send(Cmd::Pause);
+    }
+
+    pub fn seek(&self, frame: u64) {
+        let _ = self.tx.send(Cmd::Seek(frame));
+    }
+
+    pub fn set_loop(&self, on: bool) {
+        let _ = self.tx.send(Cmd::SetLoop(on));
+    }
+
+    pub fn set_muted(&self, on: bool) {
+        self.shared.muted.store(on, Ordering::Release);
+    }
+
+    /// Sound controls (neutral `Params` = bypass, bit-identical samples).
+    pub fn set_dsp(&self, params: Params) {
+        let _ = self.tx.send(Cmd::SetDsp(Box::new(params)));
+    }
+
+    pub fn set_output(&self, settings: OutputSettings) {
+        let _ = self.tx.send(Cmd::SetOutput(settings));
+    }
+}
+
+/// A running crossfade: the next track decodes alongside the end of the current one.
+struct Xf {
+    dec: Decoder,
+    tag: u64,
+    mono: bool,
+    crossfade_frames: u64,
+    /// The incoming track's normalization, and its gain relative to the outgoing one (the chain keeps the outgoing
+    /// track's gain until the fade is over).
+    norm_b: f64,
+    rel: f64,
+    /// Frames the fade lasts and has done.
+    len: u64,
+    done: u64,
+    a: Vec<i32>,
+    b: Vec<i32>,
+}
+
+struct Worker {
+    dec: Decoder,
+    /// The queued next track and the running crossfade into it.
+    next: Option<Box<Next>>,
+    xf: Option<Xf>,
+    /// The last sound settings sent, the normalization the chain uses now, and one to switch to before the next block.
+    dsp: Option<Params>,
+    norm_cur: f64,
+    norm_switch: Option<f64>,
+    /// The decoded track's tag, the track the device is in, the frames decoded after a crossfade.
+    cur_tag: u64,
+    device_track: u64,
+    totals: std::collections::HashMap<u64, u64>,
+    carry: Vec<i32>,
+    carry_src: u64,
+    tmp: Vec<i32>,
+    /// Source format as played: mono becomes stereo.
+    info: SourceFormat,
+    mono: bool,
+    chain: Option<Chain>,
+    settings: OutputSettings,
+    shared: Arc<Shared>,
+    status: Arc<Mutex<Option<OutputStatus>>>,
+    events: EventSink,
+    #[cfg(any(windows, target_os = "linux"))]
+    stream: Option<Stream>,
+    prod: Option<Producer>,
+    /// Processed samples not yet in the ring.
+    pending: Vec<i32>,
+    scratch: Vec<i32>,
+    processed: Vec<i32>,
+    /// Output frames produced since the last seek.
+    out_written: u64,
+    /// Bit depth of the device (dither target while the DSP runs).
+    dither_bits: u32,
+    looping: bool,
+    playing: bool,
+    ended: bool,
+}
+
+/// Ring capacity: one second of audio.
+fn ring_samples(info: &SourceFormat) -> usize {
+    info.rate as usize * info.channels as usize
+}
+
+/// How far ahead the ring is filled: short (100 ms), so the sound controls react at once.
+fn fill_target(info: &SourceFormat) -> usize {
+    ring_samples(info) / 10
+}
+
+/// What the device thread runs: flush on a seek, silence while paused (keep mode), mute.
+fn make_fill(sh: Arc<Shared>, mut cons: crate::ring::Consumer, ch: usize) -> crate::output::Fill {
+    let mut seen = sh.epoch.load(Ordering::Acquire);
+    Box::new(move |out: &mut [i32]| {
+        let e = sh.epoch.load(Ordering::Acquire);
+        if e != seen {
+            // a seek: drop the old audio; this one period stays silent on purpose
+            cons.clear();
+            seen = e;
+            sh.acked.store(e, Ordering::Release);
+            return 0;
+        }
+        if sh.paused_output.load(Ordering::Acquire) {
+            return 0;
+        }
+        let n = cons.pop(out);
+        sh.consumed.fetch_add((n / ch) as u64, Ordering::AcqRel);
+        if n < out.len() && !sh.eof.load(Ordering::Acquire) {
+            sh.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        if sh.muted.load(Ordering::Acquire) {
+            out[..n].fill(0);
+        }
+        if let Ok(mut sc) = sh.scope.try_lock() {
+            sc.push(&out[..n], ch);
+        }
+        n
+    })
+}
+
+impl Worker {
+    fn new(dec: Decoder, settings: OutputSettings, shared: Arc<Shared>, status: Arc<Mutex<Option<OutputStatus>>>, events: EventSink) -> Self {
+        let mut info = dec.info().clone();
+        let mono = info.channels == 1;
+        if mono {
+            info.channels = 2;
+        }
+        // the chain is stereo; multichannel files play untouched
+        let chain = (info.channels == 2).then(|| Chain::new(info.rate));
+        let mut totals = std::collections::HashMap::new();
+        if let Some(t) = dec.total_frames() {
+            totals.insert(0, t);
+        }
+        Worker {
+            dec,
+            next: None,
+            xf: None,
+            dsp: None,
+            norm_cur: 0.0,
+            norm_switch: None,
+            cur_tag: 0,
+            device_track: 0,
+            totals,
+            carry: Vec::new(),
+            carry_src: 0,
+            tmp: Vec::new(),
+            info,
+            mono,
+            chain,
+            settings,
+            shared,
+            status,
+            events,
+            #[cfg(any(windows, target_os = "linux"))]
+            stream: None,
+            prod: None,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+            processed: Vec::new(),
+            out_written: 0,
+            dither_bits: 32,
+            looping: false,
+            playing: false,
+            ended: false,
+        }
+    }
+
+    fn run(mut self, rx: Receiver<Cmd>) {
+        loop {
+            // playing: top up the ring every few ms; paused: just wait for commands
+            let wait = if self.playing { Duration::from_millis(5) } else { Duration::from_secs(3600) };
+            match rx.recv_timeout(wait) {
+                Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(cmd) => self.command(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.playing {
+                self.watch_device();
+                self.pump();
+                self.check_end();
+            }
+        }
+        self.close();
+    }
+
+    /// The device went away: pause where the music was (like the big players: headphones out = silence, not the
+    /// speakers). The Windows default changed (headphones plugged in): continue there.
+    #[cfg(windows)]
+    fn watch_device(&mut self) {
+        let Some(s) = &self.stream else { return };
+        if s.lost.load(Ordering::Acquire) {
+            let name = s.device.name.clone();
+            let pos = self.shared.position();
+            self.close();
+            self.restart_at(pos);
+            self.set_playing(false);
+            (self.events)(Event::DeviceLost(name));
+        } else if s.moved.load(Ordering::Acquire) {
+            let pos = self.shared.position();
+            self.close();
+            self.restart_at(pos);
+            if !self.open() {
+                self.set_playing(false);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    fn watch_device(&mut self) {}
+
+    /// A paused stream whose device went away is thrown away before playing again.
+    #[cfg(windows)]
+    fn drop_dead_stream(&mut self) {
+        if self.stream.as_ref().is_some_and(|s| s.lost.load(Ordering::Acquire) || s.moved.load(Ordering::Acquire)) {
+            let pos = self.shared.position();
+            self.close();
+            self.restart_at(pos);
+        }
+    }
+    #[cfg(not(windows))]
+    fn drop_dead_stream(&mut self) {}
+
+    fn command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Queue(mut n) => {
+                // shared mode (the system mixer, our own converter in front of it): a next track at another rate is
+                // converted to this stream's rate, so it crossfades / joins like any other (bit-perfect never converts)
+                if let Some(n) = n.as_mut() {
+                    let ch = |c: u16| if c == 1 { 2 } else { c };
+                    let i = n.decoder.info();
+                    if self.settings.mode == ShareMode::Shared && i.rate != self.info.rate && ch(i.channels) == ch(self.info.channels) {
+                        n.decoder.convert_to(self.info.rate);
+                    }
+                }
+                if let Some(t) = n.as_ref().and_then(|n| n.decoder.total_frames()) {
+                    self.totals.insert(n.as_ref().map_or(0, |n| n.tag), t);
+                }
+                self.next = n;
+            }
+            Cmd::Play => self.play(),
+            Cmd::Pause => self.pause(),
+            Cmd::Seek(frame) => self.seek(frame),
+            Cmd::SetLoop(on) => self.looping = on,
+            Cmd::SetOutput(s) => {
+                self.settings = s;
+                if self.stream_open() {
+                    // reopen at the current position on the new device / mode
+                    let pos = self.shared.position();
+                    self.close();
+                    self.restart_at(pos);
+                    if self.playing {
+                        self.open();
+                    }
+                }
+            }
+            Cmd::SetDsp(p) => {
+                // debug builds: `TVIMP_AUDIO_LOG=1` logs what the sound controls send
+                if cfg!(debug_assertions) && std::env::var_os("TVIMP_AUDIO_LOG").is_some() {
+                    eprintln!(
+                        "[audio] dsp: volume {:.1} filter {:.1} tempo {:.3} pitch {:.2} nc {:.0} reverb {:.0} echo {:.0} fb {:.0} width {:.0} 8d {:.0} norm {:.1} dB neutral {} chain {}",
+                        p.volume, p.filter, p.tempo, p.pitch, p.nightcore, p.reverb, p.echo, p.feedback, p.width, p.rotate, p.norm_db, p.neutral(), self.chain.is_some()
+                    );
+                }
+                // during a crossfade (and until its end is processed) the chain keeps the outgoing track's
+                // normalization; the incoming one is scaled in the mix
+                self.dsp = Some((*p).clone());
+                let mut p = p;
+                if self.xf.is_some() || self.norm_switch.is_some() {
+                    p.norm_db = self.norm_cur;
+                } else {
+                    self.norm_cur = p.norm_db;
+                }
+                if let Some(c) = &mut self.chain {
+                    c.set(&p);
+                    // nothing played since the start / the last seek: no glide from the old values
+                    if self.out_written == 0 {
+                        c.snap();
+                    }
+                    self.shared.dsp_active.store(!c.bypassed(), Ordering::Release);
+                }
+            }
+            Cmd::Quit => {}
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn stream_open(&self) -> bool {
+        self.stream.is_some()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn stream_open(&self) -> bool {
+        false
+    }
+
+    fn set_playing(&mut self, on: bool) {
+        if self.playing != on {
+            self.playing = on;
+            self.shared.playing.store(on, Ordering::Release);
+            (self.events)(Event::Playing(on));
+        }
+    }
+
+    fn play(&mut self) {
+        if self.ended {
+            // play after the end starts over, like the web player
+            self.restart_at(0);
+        }
+        self.shared.paused_output.store(false, Ordering::Release);
+        self.drop_dead_stream();
+        if !self.stream_open() && !self.open() {
+            return;
+        }
+        self.set_playing(true);
+    }
+
+    fn pause(&mut self) {
+        if !self.playing {
+            return;
+        }
+        self.set_playing(false);
+        match self.settings.pause {
+            PauseBehavior::Keep if self.stream_open() => self.shared.paused_output.store(true, Ordering::Release),
+            _ => {
+                // the ring is lost with the stream: continue later exactly where the device stopped
+                let pos = self.shared.position();
+                self.close();
+                self.restart_at(pos);
+            }
+        }
+    }
+
+    fn seek(&mut self, frame: u64) {
+        let frame = self.dec.total_frames().map_or(frame, |t| frame.min(t));
+        self.restart_at(frame);
+        if self.stream_open() {
+            // decode the new spot first, so the ring is refilled right after the flush
+            let ahead = fill_target(&self.info);
+            while self.pending.len() < ahead && !self.shared.eof.load(Ordering::Acquire) {
+                self.decode_more();
+            }
+            // flush handshake: the device thread empties the ring on its next wake-up
+            let e = self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let t0 = std::time::Instant::now();
+            while self.shared.acked.load(Ordering::Acquire) != e && t0.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // old samples played meanwhile do not count for the new position
+            self.shared.consumed.store(0, Ordering::Release);
+            if self.playing || self.settings.pause == PauseBehavior::Keep {
+                self.pump();
+            }
+        }
+    }
+
+    /// Decoder to `frame`, nothing queued; the position reads `frame` from now on.
+    fn restart_at(&mut self, frame: u64) {
+        self.pending.clear();
+        self.carry.clear();
+        if let Some(mut xf) = self.xf.take() {
+            let _ = xf.dec.seek(0);
+            self.next = Some(Box::new(Next { decoder: xf.dec, tag: xf.tag, crossfade_frames: xf.crossfade_frames, norm_db: xf.norm_b }));
+        }
+        if let Err(e) = self.dec.seek(frame) {
+            (self.events)(Event::Error(e.to_string()));
+        }
+        if let Some(c) = &mut self.chain {
+            // reverb / echo tails and the time-stretch history belong to the old spot
+            c.reset();
+        }
+        self.out_written = 0;
+        *self.shared.markers.lock().unwrap() = VecDeque::from([Marker { out: 0, src: frame, tempo: 1.0, track: self.cur_tag }]);
+        self.shared.consumed.store(0, Ordering::Release);
+        self.shared.eof.store(false, Ordering::Release);
+        self.ended = false;
+    }
+
+    /// Decode until the ring holds `fill_target` (or the file ends).
+    fn pump(&mut self) {
+        let target = fill_target(&self.info);
+        let cap = ring_samples(&self.info).next_power_of_two();
+        if self.prod.is_none() {
+            // the ring is created with the stream; before that decode ahead into `pending`
+            while self.pending.len() < target && !self.shared.eof.load(Ordering::Acquire) {
+                self.decode_more();
+            }
+            return;
+        }
+        loop {
+            let queued = cap.saturating_sub(self.prod.as_ref().map_or(cap, |p| p.free()));
+            if queued >= target {
+                break;
+            }
+            if !self.pending.is_empty() {
+                let want = (target - queued).min(self.pending.len());
+                let n = self.prod.as_mut().map_or(0, |p| p.push(&self.pending[..want]));
+                self.pending.drain(..n);
+                if n < want {
+                    break;
+                }
+                continue;
+            }
+            if self.shared.eof.load(Ordering::Acquire) {
+                break;
+            }
+            self.decode_more();
+        }
+        // forget markers the device has passed (keep the one it is in)
+        let c = self.shared.consumed.load(Ordering::Acquire);
+        let track = {
+            let mut m = self.shared.markers.lock().unwrap();
+            while m.len() > 1 && m[1].out <= c {
+                m.pop_front();
+            }
+            m.front().map_or(self.device_track, |k| k.track)
+        };
+        if track != self.device_track {
+            self.device_track = track;
+            self.shared.total.store(self.totals.get(&track).copied().unwrap_or(u64::MAX), Ordering::Release);
+            (self.events)(Event::Advanced(track));
+        }
+    }
+
+    fn compatible(&self, d: &Decoder) -> bool {
+        let i = d.info();
+        let ch = if i.channels == 1 { 2 } else { i.channels };
+        i.rate == self.info.rate && ch == self.info.channels
+    }
+
+    fn map_into(out: &mut Vec<i32>, src: &[i32], mono: bool) {
+        if mono {
+            out.extend(src.iter().flat_map(|s| [*s, *s]));
+        } else {
+            out.extend_from_slice(src);
+        }
+    }
+
+    /// The next block of source samples (stereo-mapped) into `scratch`, with the source frame and track it starts at.
+    /// Handles gapless switching and crossfades. `None` = nothing more to play.
+    fn next_raw(&mut self) -> Result<Option<(u64, u64)>, crate::Error> {
+        // a crossfade ended with the last block: from this one on, the new track's own normalization
+        if let Some(n) = self.norm_switch.take() {
+            self.set_norm(n);
+        }
+        let ch = self.info.channels as usize;
+        // start a crossfade when the current track is within the fade of its end
+        if self.xf.is_none() && !self.looping {
+            let start = match (&self.next, self.dec.total_frames()) {
+                (Some(n), Some(t)) if n.crossfade_frames > 0 && self.compatible(&n.decoder) => {
+                    let left = t.saturating_sub(self.dec.position());
+                    left > 0 && left <= n.crossfade_frames
+                }
+                _ => false,
+            };
+            if start {
+                let n = self.next.take().expect("checked above");
+                let left = self.dec.total_frames().unwrap_or(0).saturating_sub(self.dec.position()).max(1);
+                let mono = n.decoder.info().channels == 1;
+                let rel = if self.chain.is_some() { 10f64.powf((n.norm_db - self.norm_cur) / 20.0) } else { 1.0 };
+                self.xf = Some(Xf {
+                    dec: n.decoder,
+                    tag: n.tag,
+                    mono,
+                    crossfade_frames: n.crossfade_frames,
+                    norm_b: n.norm_db,
+                    rel,
+                    len: left,
+                    done: 0,
+                    a: Vec::new(),
+                    b: Vec::new(),
+                });
+            }
+        }
+        if self.xf.is_some() {
+            let want = 2048 * ch;
+            let mut a_eof = false;
+            while self.xf.as_ref().is_some_and(|x| x.a.len() < want) {
+                self.tmp.clear();
+                if self.dec.next(&mut self.tmp)? {
+                    let (mono, tmp) = (self.mono, std::mem::take(&mut self.tmp));
+                    if let Some(x) = self.xf.as_mut() {
+                        Self::map_into(&mut x.a, &tmp, mono);
+                    }
+                    self.tmp = tmp;
+                } else {
+                    a_eof = true;
+                    break;
+                }
+            }
+            let xf = self.xf.as_mut().expect("crossfade");
+            let mut b_eof = false;
+            while xf.b.len() < want {
+                self.tmp.clear();
+                if xf.dec.next(&mut self.tmp)? {
+                    Self::map_into(&mut xf.b, &self.tmp, xf.mono);
+                } else {
+                    b_eof = true;
+                    break;
+                }
+            }
+            let src_b = xf.dec.position().saturating_sub((xf.b.len() / ch) as u64);
+            let n = if a_eof { xf.b.len() / ch } else { (xf.a.len().min(xf.b.len())) / ch };
+            self.scratch.clear();
+            for f in 0..n {
+                let x = ((xf.done + f as u64) as f64 / xf.len as f64).min(1.0);
+                let (ga, gb) = ((x * std::f64::consts::FRAC_PI_2).cos(), (x * std::f64::consts::FRAC_PI_2).sin() * xf.rel);
+                for c in 0..ch {
+                    let a = xf.a.get(f * ch + c).copied().unwrap_or(0) as f64;
+                    let b = xf.b.get(f * ch + c).copied().unwrap_or(0) as f64;
+                    self.scratch.push((a * ga + b * gb).clamp(i32::MIN as f64, i32::MAX as f64) as i32);
+                }
+            }
+            let na = (n * ch).min(xf.a.len());
+            xf.a.drain(..na);
+            xf.b.drain(..n * ch);
+            xf.done += n as u64;
+            let tag = xf.tag;
+            if (a_eof && xf.a.is_empty()) || xf.done >= xf.len || (b_eof && xf.b.is_empty()) {
+                let xf = self.xf.take().expect("crossfade");
+                self.carry_src = xf.dec.position().saturating_sub((xf.b.len() / ch) as u64);
+                self.carry = xf.b;
+                self.dec = xf.dec;
+                self.mono = xf.mono;
+                self.cur_tag = xf.tag;
+                self.norm_switch = Some(xf.norm_b);
+            }
+            if n == 0 && self.xf.is_none() && self.carry.is_empty() {
+                return self.next_raw();
+            }
+            return Ok(Some((src_b, tag)));
+        }
+        if !self.carry.is_empty() {
+            self.scratch.clear();
+            self.scratch.append(&mut self.carry);
+            return Ok(Some((self.carry_src, self.cur_tag)));
+        }
+        loop {
+            let src = self.dec.position();
+            self.tmp.clear();
+            if self.dec.next(&mut self.tmp)? {
+                self.scratch.clear();
+                let tmp = std::mem::take(&mut self.tmp);
+                Self::map_into(&mut self.scratch, &tmp, self.mono);
+                self.tmp = tmp;
+                return Ok(Some((src, self.cur_tag)));
+            }
+            if self.looping {
+                self.dec.seek(0)?;
+                continue;
+            }
+            // gapless: the queued track takes over when the device can play it as it is
+            if self.next.as_ref().is_some_and(|n| self.compatible(&n.decoder)) {
+                let n = self.next.take().expect("checked above");
+                self.mono = n.decoder.info().channels == 1;
+                self.dec = n.decoder;
+                self.cur_tag = n.tag;
+                // gapless: the old track's last block is already processed, this track's first one is next
+                self.set_norm(n.norm_db);
+                continue;
+            }
+            return Ok(None);
+        }
+    }
+
+    /// The chain's normalization, at once (no glide: it changes exactly at a track boundary).
+    fn set_norm(&mut self, db: f64) {
+        self.norm_cur = db;
+        let (Some(c), Some(p)) = (&mut self.chain, &self.dsp) else { return };
+        let mut p = p.clone();
+        p.norm_db = db;
+        c.set(&p);
+        c.snap_norm();
+        self.shared.dsp_active.store(!c.bypassed(), Ordering::Release);
+    }
+
+    fn decode_more(&mut self) {
+        match self.next_raw() {
+            Ok(Some((src, track))) => {
+                self.processed.clear();
+                let tempo = match &mut self.chain {
+                    Some(c) => {
+                        c.process(&self.scratch, &mut self.processed, self.dither_bits);
+                        self.shared.dsp_active.store(!c.bypassed(), Ordering::Release);
+                        c.tempo()
+                    }
+                    None => {
+                        self.processed.extend_from_slice(&self.scratch);
+                        1.0
+                    }
+                };
+                let frames = (self.processed.len() / self.info.channels as usize) as u64;
+                self.shared.markers.lock().unwrap().push_back(Marker { out: self.out_written, src, tempo, track });
+                self.out_written += frames;
+                self.pending.extend_from_slice(&self.processed);
+            }
+            Ok(None) => self.shared.eof.store(true, Ordering::Release),
+            Err(e) => {
+                (self.events)(Event::Error(e.to_string()));
+                self.shared.eof.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn check_end(&mut self) {
+        // everything decoded and handed to the device
+        if self.shared.eof.load(Ordering::Acquire) && self.pending.is_empty() && self.shared.consumed.load(Ordering::Acquire) >= self.out_written {
+            let total = self.dec.position();
+            self.close();
+            self.set_playing(false);
+            self.ended = true;
+            *self.shared.markers.lock().unwrap() = VecDeque::from([Marker { out: 0, src: total, tempo: 1.0, track: self.cur_tag }]);
+            self.shared.consumed.store(0, Ordering::Release);
+            (self.events)(Event::Ended);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn open(&mut self) -> bool {
+        let info = self.info.clone();
+        self.pump();
+        let ch = info.channels as usize;
+        let id = self.settings.device.clone();
+        let (mut prod, cons) = ring(ring_samples(&info));
+        // what was decoded ahead goes in first
+        let n = prod.push(&self.pending);
+        self.pending.drain(..n);
+        let result = match Stream::open(id.as_deref(), &info, self.settings.mode, make_fill(self.shared.clone(), cons, ch)) {
+            Ok(s) => Ok((s, None)),
+            Err(e) if self.settings.mode == ShareMode::Exclusive => {
+                // e.g. the device cannot run at the file's rate: let the system mixer resample instead of silence
+                let reason = e.to_string();
+                // the ring went with the failed closure: requeue from the current position
+                let pos = self.shared.position();
+                self.restart_at(pos);
+                self.pump();
+                let (mut p2, c2) = ring(ring_samples(&info));
+                let n = p2.push(&self.pending);
+                self.pending.drain(..n);
+                prod = p2;
+                Stream::open(id.as_deref(), &info, ShareMode::Shared, make_fill(self.shared.clone(), c2, ch)).map(|s| (s, Some(reason)))
+            }
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok((stream, fallback)) => {
+                self.dither_bits = if stream.format.float { 32 } else { stream.format.valid_bits as u32 };
+                let status = OutputStatus {
+                    fidelity: fidelity(&info, &stream.format, stream.mode, &stream.device),
+                    device: stream.device.clone(),
+                    format: stream.format,
+                    mode: stream.mode,
+                    fallback,
+                };
+                if let Ok(mut s) = self.status.lock() {
+                    *s = Some(status.clone());
+                }
+                self.stream = Some(stream);
+                self.prod = Some(prod);
+                (self.events)(Event::Output(status));
+                true
+            }
+            Err(e) => {
+                (self.events)(Event::Error(e.to_string()));
+                false
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn open(&mut self) -> bool {
+        (self.events)(Event::Error(Error::Device("audio output is not implemented on this system yet".into()).to_string()));
+        false
+    }
+
+    fn close(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.stream.take().is_some() {
+            (self.events)(Event::Released);
+        }
+        self.prod = None;
+        self.shared.paused_output.store(false, Ordering::Release);
+        // the stream (and its seek handshake) is gone: nothing can be waiting for an ack
+        let e = self.shared.epoch.load(Ordering::Acquire);
+        self.shared.acked.store(e, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 16-bit stereo WAV of `frames` frames of a constant value, written to a temp file.
+    fn wav(name: &str, frames: u32, value: i16, rate: u32) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("tvimp-engine-test-{name}-{}.wav", std::process::id()));
+        let data = frames * 4;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 4).to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        for _ in 0..frames * 2 {
+            b.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    fn worker(first: &std::path::Path) -> Worker {
+        let dec = Decoder::open_path(first).unwrap();
+        let shared = Arc::new(Shared {
+            consumed: AtomicU64::new(0),
+            markers: Mutex::new(VecDeque::new()),
+            playing: AtomicBool::new(false),
+            eof: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            acked: AtomicU64::new(0),
+            paused_output: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            dsp_active: AtomicBool::new(false),
+            total: AtomicU64::new(u64::MAX),
+            scope: Mutex::new(Scope { buf: vec![0.0; SCOPE_LEN], pos: 0 }),
+        });
+        Worker::new(dec, OutputSettings::default(), shared, Arc::new(Mutex::new(None)), Box::new(|_| {}))
+    }
+
+    /// Everything the worker would play: (frames, the tracks in order of appearance).
+    fn drain(w: &mut Worker) -> (usize, Vec<u64>, Vec<i32>) {
+        let (mut frames, mut tracks, mut all) = (0, Vec::new(), Vec::new());
+        while let Some((_, t)) = w.next_raw().unwrap() {
+            frames += w.scratch.len() / 2;
+            all.extend_from_slice(&w.scratch);
+            if tracks.last() != Some(&t) {
+                tracks.push(t);
+            }
+        }
+        (frames, tracks, all)
+    }
+
+    #[test]
+    fn gapless_joins_exactly() {
+        let a = wav("a", 30_000, 1000, 44100);
+        let b = wav("b", 20_000, -1000, 44100);
+        let mut w = worker(&a);
+        w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 7, crossfade_frames: 0, norm_db: 0.0 }));
+        let (frames, tracks, all) = drain(&mut w);
+        assert_eq!(frames, 50_000);
+        assert_eq!(tracks, vec![0, 7]);
+        // no gap and no change: the first B sample follows the last A sample
+        assert_eq!(all[30_000 * 2 - 1], 1000 << 16);
+        assert_eq!(all[30_000 * 2], -1000 << 16);
+    }
+
+    #[test]
+    fn shared_mode_crossfades_another_rate() {
+        // 48 kHz then 44.1 kHz: converted to the stream's rate, so it fades in instead of starting after a gap
+        let a = wav("xrate-a", 30_000, 1000, 48000);
+        let b = wav("xrate-b", 22_050, 1000, 44100);
+        let mut w = worker(&a);
+        w.settings.mode = ShareMode::Shared;
+        w.command(Cmd::Queue(Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 5, crossfade_frames: 10_000, norm_db: 0.0 }))));
+        assert_eq!(w.next.as_ref().map(|n| n.decoder.info().rate), Some(48000));
+        let (frames, tracks, _) = drain(&mut w);
+        assert_eq!(tracks, vec![0, 5]);
+        // 30k + 24k (0.5 s at 48 kHz) - ~10k of overlap
+        assert!((43_000..=45_500).contains(&frames), "got {frames}");
+        // bit-perfect (exclusive): never converted, so no fade and no join (a new player plays it)
+        let mut w = worker(&a);
+        w.command(Cmd::Queue(Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 5, crossfade_frames: 10_000, norm_db: 0.0 }))));
+        assert_eq!(w.next.as_ref().map(|n| n.decoder.info().rate), Some(44100));
+        let (frames, tracks, _) = drain(&mut w);
+        assert_eq!((frames, tracks), (30_000, vec![0]));
+    }
+
+    #[test]
+    fn converted_decoder_keeps_time() {
+        let b = wav("convert", 44_100, 1000, 44100);
+        let mut d = Decoder::open_path(&b).unwrap();
+        d.convert_to(48000);
+        assert_eq!(d.total_frames(), Some(48_000));
+        let mut out = Vec::new();
+        while d.next(&mut out).unwrap() {}
+        let frames = out.len() / 2;
+        assert!((47_990..=48_000).contains(&frames), "a second in, a second out: {frames}");
+        assert_eq!(d.position() as usize, frames);
+        // the middle keeps the level
+        assert!((out[48_000] - (1000 << 16)).abs() < (1000 << 16) / 100);
+        d.seek(24_000).unwrap();
+        assert_eq!(d.position(), 24_000);
+        let mut rest = Vec::new();
+        while d.next(&mut rest).unwrap() {}
+        assert!((23_990..=24_000).contains(&(rest.len() / 2)), "{}", rest.len() / 2);
+    }
+
+    #[test]
+    fn crossfade_overlaps_by_its_length() {
+        let a = wav("c", 30_000, 1000, 44100);
+        let b = wav("d", 20_000, 1000, 44100);
+        let mut w = worker(&a);
+        w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 3, crossfade_frames: 10_000, norm_db: 0.0 }));
+        let (frames, tracks, all) = drain(&mut w);
+        // the fade starts at a packet boundary, so the overlap is up to one packet shorter than asked
+        assert!((40_000..=41_200).contains(&frames), "30k + 20k - ~10k of overlap, got {frames}");
+        assert_eq!(tracks, vec![0, 3]);
+        // equal-power fade of two equal signals: never louder than sqrt(2) x, never silent
+        let peak = all.iter().map(|s| s.unsigned_abs()).max().unwrap() as f64;
+        assert!(peak <= (1000i64 << 16) as f64 * 1.4143);
+        assert!(all.iter().all(|s| *s != 0));
+    }
+
+    /// Tracks with different normalization: the outgoing one keeps its level through the fade, the incoming one
+    /// ends at its own, and nothing steps on the way (the gain used to switch at the start of the fade).
+    #[test]
+    fn crossfade_keeps_each_tracks_normalization() {
+        let a = wav("g", 30_000, 1000, 44100);
+        let b = wav("h", 20_000, 1000, 44100);
+        let mut w = worker(&a);
+        w.command(Cmd::SetDsp(Box::new(Params { norm_db: -6.0, ..Params::default() })));
+        w.chain.as_mut().unwrap().snap();
+        w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 3, crossfade_frames: 10_000, norm_db: 0.0 }));
+        let mut out: Vec<i32> = Vec::new();
+        while w.next_raw().unwrap().is_some() {
+            // the player sends the new track's settings as soon as the fade starts: they must not touch track A
+            if w.xf.is_some() {
+                w.command(Cmd::SetDsp(Box::new(Params { norm_db: 0.0, ..Params::default() })));
+            }
+            let mut p = Vec::new();
+            w.chain.as_mut().unwrap().process(&w.scratch, &mut p, 24);
+            out.extend_from_slice(&p);
+        }
+        let lv: Vec<f64> = out.chunks(2).map(|f| f[0] as f64 / (1000i64 << 16) as f64).collect();
+        let half = 10f64.powf(-6.0 / 20.0);
+        assert!((lv[5_000] - half).abs() < 0.02, "A at -6 dB, got {}", lv[5_000]);
+        let last = *lv.last().unwrap();
+        assert!((last - 1.0).abs() < 0.02, "B at 0 dB, got {last}");
+        let step = lv.windows(2).skip(1_000).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+        assert!(step < 0.01, "a level step of {step}");
+        assert_eq!(w.norm_cur, 0.0);
+    }
+
+    #[test]
+    fn other_rate_is_not_joined() {
+        let a = wav("e", 10_000, 1000, 44100);
+        let b = wav("f", 10_000, 1000, 48000);
+        let mut w = worker(&a);
+        w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 1, crossfade_frames: 0, norm_db: 0.0 }));
+        let (frames, tracks, _) = drain(&mut w);
+        assert_eq!(frames, 10_000);
+        assert_eq!(tracks, vec![0]);
+        assert!(w.next.is_some(), "left for a new player");
+    }
+}

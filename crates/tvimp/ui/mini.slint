@@ -1,0 +1,85 @@
+// The mini player: a small window that stays on top (cover, title, transport, heart, progress). Dragged anywhere
+// by its background; the real window comes back with the expand button.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { IconBtn, RoundBtn, PlayBtn, Cover, Marquee, Art } from "widgets.slint";
+
+export component MiniPlayer inherits Window {
+    title: "TVIMP";
+    no-frame: true;
+    width: 400px;
+    height: 112px;
+    background: #0b0e14;
+    in property <string> track-title;
+    in property <string> track-artist;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <Art> art;
+    in property <bool> has-track;
+    in property <bool> playing;
+    in property <float> position;
+    in property <bool> loved;
+    callback drag();
+    callback toggle-play();
+    callback next();
+    callback prev();
+    callback love();
+    callback open-main();
+    callback close();
+
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.line2;
+        // the background moves the window
+        TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.drag();
+                }
+            }
+        }
+        HorizontalLayout {
+            padding: 12px;
+            padding-bottom: 15px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Cover { width: 84px; height: 84px; image: root.cover; has-image: root.has-cover; radius: 10px; art: root.art; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Marquee { text: root.has-track ? root.track-title : "Nothing playing"; font-weight: 600; font-size: 15px; active: root.has-track; delay-ms: 0; fade-color: #0b0e14; }
+                Marquee { text: root.track-artist; font-size: 13px; tcolor: Theme.dim; active: true; delay-ms: 0; fade-color: #0b0e14; height: root.track-artist != "" ? 18px : 0px; }
+                Rectangle { height: 6px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 40px;
+                    VerticalLayout { alignment: center; RoundBtn { d: 32px; icon-size: 14px; icon: Icons.skip-back; clicked => { root.prev(); } } }
+                    VerticalLayout { alignment: center; PlayBtn { d: 40px; playing: root.playing; clicked => { root.toggle-play(); } } }
+                    VerticalLayout { alignment: center; RoundBtn { d: 32px; icon-size: 14px; icon: Icons.skip-forward; clicked => { root.next(); } } }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        IconBtn { size: 30px; icon-size: 16px; boxed: false; visible: root.has-track; icon: root.loved ? Icons.heart-fill : Icons.heart; on: root.loved; clicked => { root.love(); } }
+                    }
+                    VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 16px; boxed: false; icon: Icons.maximize-2; clicked => { root.open-main(); } } }
+                    VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 16px; boxed: false; icon: Icons.x; clicked => { root.close(); } } }
+                }
+            }
+        }
+        // progress along the bottom edge
+        Rectangle {
+            y: parent.height - 3px;
+            height: 3px;
+            background: #ffffff12;
+            Rectangle {
+                x: 0;
+                width: parent.width * clamp(root.position, 0, 1);
+                background: Theme.teal;
+            }
+        }
+    }
+}

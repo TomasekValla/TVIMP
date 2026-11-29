@@ -1,0 +1,3372 @@
+// TVIMP main window: sidebar (navigation, pinned, folder tree, playlists, analysis), centre (search, folder or search
+// results), right panel (now playing + up next) and the player bar.
+
+import { Theme, Motion, Tier } from "theme.slint";
+import { ListView } from "std-widgets.slint";
+import { Icons } from "icons.slint";
+import { PlayState, Bench, WheelLatch, EqBars, Ico, IconBtn, CtrlBtn, RoundBtn, PlayBtn, BrandFill, Btn, Badge, Cover, Slider, Marquee, Tip, Switch, Art, Fmt, Shapes } from "widgets.slint";
+import { TrackItem, RowSlot, Pane, PaneShape, SubItem, ChipSection, TrackCard, TrackRow, SubChip, WrapBadges } from "library.slint";
+import { Deck, SoundRack, EqCard, EqShapeMenu, KnobData, PresetChip, PresetLine, EqTick, EqCurve, EqPoint, EqCol, EqMenuItem } from "deck.slint";
+
+// "Properties and tags": an editable tag and a line of file details
+export struct PropField { key: string, label: string, value: string, hint: string }
+export struct PropInfo { label: string, value: string }
+
+export { MiniPlayer } from "mini.slint";
+export { Bench, WheelLatch, TrackItem, RowSlot, Pane, PaneShape, SubItem, ChipSection, Theme, Icons, Art, Shapes, Deck, KnobData, PresetChip, PresetLine, EqTick, EqCurve, EqPoint, EqCol, EqMenuItem }
+
+export struct TreeRow {
+    folder: int,
+    name: string,
+    count: string,
+    depth: int,
+    has-kids: bool,
+    open: bool,
+    selected: bool,
+    // 0 folder, 1 library root, 2 pinned, 3 playlist
+    kind: int,
+    // the playing track is in this folder (or below it)
+    playing: bool,
+    // hidden from search and the pages (dimmed, with a crossed eye)
+    excluded: bool,
+}
+
+export struct QueueItem {
+    pos: int,
+    title: string,
+    artist: string,
+    dur: string,
+    cover: image,
+    has-cover: bool,
+    art: Art,
+    current: bool,
+}
+
+// A row slot of the Up next list: which row it shows (`r`) and that row.
+export struct QueueSlot { r: int, q: QueueItem }
+
+export struct OutputDevice {
+    name: string,
+    note: string,
+    selected: bool,
+    bluetooth: bool,
+}
+
+// One choice of the output mode (big tappable row with a line of explanation).
+component ModeRow inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> on;
+    callback clicked();
+    height: mr-col.preferred-height + 26px;
+    border-radius: 12px;
+    background: on ? #2fe6c010 : (mr-ta.has-hover ? #ffffff08 : transparent);
+    border-width: 1px;
+    border-color: on ? #2fe6c040 : Theme.line;
+    animate background, border-color { duration: Motion.fast; }
+    mr-col := VerticalLayout {
+        x: 40px;
+        y: 13px;
+        width: parent.width - 56px;
+        height: self.preferred-height;
+        alignment: start;
+        spacing: 3px;
+        Text { text: root.title; font-size: 14px; font-weight: 600; color: Theme.text; }
+        Text { text: root.text; font-size: 12px; color: Theme.dim; wrap: word-wrap; }
+    }
+    Rectangle {
+        x: 14px;
+        y: 14px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: root.on ? Theme.teal : Theme.faint;
+        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.teal; visible: root.on; }
+    }
+    mr-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component DeviceRow inherits Rectangle {
+    in property <OutputDevice> d;
+    callback clicked();
+    height: 54px;
+    border-radius: 10px;
+    background: d.selected ? #ffffff0c : (dr-ta.has-hover ? #ffffff07 : transparent);
+    animate background { duration: Motion.fast; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 12px;
+        VerticalLayout { alignment: center; Ico { source: root.d.bluetooth ? Icons.radio-tower : Icons.headphones; size: 18px; colorize: root.d.selected ? Theme.teal : Theme.dim; } }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Marquee { text: root.d.name; font-size: 14px; font-weight: root.d.selected ? 600 : 500; active: dr-ta.has-hover; }
+            Marquee { text: root.d.note; font-size: 12px; tcolor: root.d.bluetooth ? Theme.warn : Theme.faint; active: dr-ta.has-hover; visible: root.d.note != ""; height: root.d.note != "" ? 17px : 0px; }
+        }
+        VerticalLayout { alignment: center; Ico { source: Icons.check; size: 16px; colorize: Theme.teal; opacity: root.d.selected ? 1 : 0; } }
+    }
+    dr-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// A switch with a title and one line of explanation (output settings).
+component OptionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    // the layout fills the row: the room above and below is its padding, never stretched in between the texts
+    height: or-row.preferred-height;
+    opacity: enabled ? 1 : 0.5;
+    or-row := HorizontalLayout {
+        padding-top: 13px;
+        padding-bottom: 13px;
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 24px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 5px;
+            Text { text: root.title; font-size: 14px; font-weight: 600; color: Theme.text; }
+            Text { text: root.text; font-size: 12.5px; color: Theme.dim; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch { on: root.on; toggled(v) => { if root.enabled { root.toggled(v); } } }
+        }
+    }
+}
+
+export struct MenuItem {
+    id: string,
+    text: string,
+    icon: image,
+    danger: bool,
+    separator: bool,
+}
+
+component SectionHead inherits HorizontalLayout {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: true;
+    in property <string> tip;
+    // a second button left of the first (empty: none)
+    in property <image> icon2;
+    in property <string> tip2;
+    callback clicked();
+    callback clicked2();
+    padding-left: 24px;
+    padding-right: 18px;
+    padding-top: 20px;
+    padding-bottom: 8px;
+    spacing: 2px;
+    Text {
+        text: root.text;
+        font-family: Theme.head;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 1.6px;
+        color: Theme.faint;
+        vertical-alignment: center;
+    }
+    Rectangle { }
+    if root.tip2 != "": IconBtn { icon: root.icon2; size: 24px; icon-size: 15px; boxed: false; tip: root.tip2; clicked => { root.clicked2(); } }
+    if root.has-icon: IconBtn { icon: root.icon; size: 24px; icon-size: 15px; boxed: false; tip: root.tip; clicked => { root.clicked(); } }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <string> key;
+    in property <bool> on;
+    callback clicked();
+    height: 38px;
+    border-radius: 10px;
+    background: on ? #ffffff0d : (ta.has-hover ? #ffffff08 : transparent);
+    animate background { duration: Motion.fast; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 11px;
+        Ico { source: root.icon; colorize: root.on ? Theme.teal : (ta.has-hover ? Theme.text : Theme.dim); y: (parent.height - 18px) / 2; }
+        Text { text: root.text; font-size: 14px; font-weight: 500; color: root.on || ta.has-hover ? Theme.text : Theme.dim; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: root.key; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component TreeItem inherits Rectangle {
+    in property <TreeRow> data;
+    callback clicked(int);
+    callback toggle(int);
+    callback menu(int, length, length);
+    height: 32px;
+    border-radius: 8px;
+    background: data.selected ? @linear-gradient(90deg, #2fe6c01c 0%, #8f66ff10 100%) : (ta.has-hover ? #ffffff08 : transparent);
+    animate background { duration: Motion.fast; }
+    if root.data.selected: Rectangle { x: 0; width: 2px; height: parent.height - 8px; background: Theme.teal; border-radius: 1px; }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(root.data.folder); }
+        double-clicked => { root.toggle(root.data.folder); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.menu(root.data.folder, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 8px + root.data.depth * 16px;
+        padding-right: 10px;
+        spacing: 7px;
+        Rectangle {
+            width: 16px;
+            if root.data.has-kids: Ico {
+                source: Icons.chevron-right;
+                size: 14px;
+                colorize: Theme.faint;
+                transform-rotation: root.data.open ? 90deg : 0deg;
+                animate transform-rotation { duration: Motion.normal; easing: Motion.out; }
+            }
+            TouchArea {
+                enabled: root.data.has-kids;
+                mouse-cursor: pointer;
+                clicked => { root.toggle(root.data.folder); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Ico {
+                size: 16px;
+                source: root.data.kind == 1 ? Icons.hard-drive : root.data.kind == 2 ? Icons.pin : root.data.kind == 3 ? Icons.list-music : (root.data.selected ? Icons.folder-open : Icons.folder);
+                colorize: root.data.kind == 2 ? Theme.warn : (root.data.selected || ta.has-hover ? Theme.text : Theme.dim);
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Marquee {
+                text: root.data.name;
+                font-size: 14px;
+                tcolor: root.data.playing ? #9fe9d6 : root.data.excluded ? Theme.faint : root.data.selected || ta.has-hover ? Theme.text : Theme.dim;
+                active: ta.has-hover;
+            }
+        }
+        if root.data.excluded: VerticalLayout { alignment: center; Ico { source: Icons.eye-off; size: 13px; colorize: Theme.faint; } }
+        if root.data.playing: VerticalLayout { alignment: center; EqBars { } }
+        Text { text: root.data.count; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+    }
+}
+
+component QueueRowItem inherits Rectangle {
+    // cached like the library rows (scrolling only moves the picture)
+    cache-rendering-hint: !Bench.has(256);
+    in property <QueueItem> q;
+    callback clicked(int);
+    property <bool> hover: ta.has-hover;
+    property <color> fill: q.current ? #0a1517 : (hover ? #0e121a : #070a0e);
+    height: 52px;
+    border-radius: 10px;
+    background: q.current || hover ? fill : transparent;
+    callback middle(length, length);
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(root.q.pos); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.middle {
+                root.middle(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout { alignment: center; Cover { follow-gen: false; width: 40px; height: 40px; image: root.q.cover; has-image: root.q.has-cover; radius: 7px; art: root.q.art; } }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Marquee { text: root.q.title; font-size: 14px; font-weight: 500; tcolor: root.q.current ? Theme.teal : Theme.text; active: root.hover; fade-color: root.fill; fades: !Theme.see-through; }
+            // no empty second line: a title without an artist sits in the middle
+            Marquee { text: root.q.artist; font-size: 12px; tcolor: Theme.faint; active: root.hover; fade-color: root.fill; fades: !Theme.see-through; visible: root.q.artist != ""; height: root.q.artist != "" ? 16px : 0px; }
+        }
+        Text { text: root.q.dur; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+    }
+}
+
+// Lyrics: one line per row (a line that does not fit glides, like every other text). Timed lyrics keep the current
+// line in the middle; the wheel looks around, and the next line change brings it back.
+component LyricsView inherits Rectangle {
+    in property <[string]> lines;
+    in property <int> line: -1;
+    property <length> lh: 34px;
+    property <length> manual;
+    property <bool> looking;
+    property <length> content: root.lines.length * root.lh + 24px;
+    property <length> follow: root.line < 0 ? 0px : clamp(root.line * root.lh - root.height / 2 + root.lh / 2, 0px, max(0px, root.content - root.height));
+    property <length> offset: root.looking ? root.manual : root.follow;
+    animate offset { duration: 320ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    changed line => { root.looking = false; }
+    clip: true;
+    TouchArea {
+        scroll-event(e) => {
+            if !root.looking {
+                root.manual = root.follow;
+                root.looking = true;
+            }
+            root.manual = clamp(root.manual - e.delta-y, 0px, max(0px, root.content - root.height));
+            return accept;
+        }
+    }
+    for l[i] in root.lines: Rectangle {
+        x: 22px;
+        y: 8px + i * root.lh - root.offset;
+        width: root.width - 44px;
+        height: root.lh;
+        Marquee {
+            width: parent.width;
+            text: l;
+            font-size: i == root.line ? 16px : 14px;
+            font-weight: i == root.line ? 700 : 500;
+            tcolor: i == root.line ? Theme.text : root.line >= 0 && i < root.line ? Theme.faint : Theme.dim;
+            active: i == root.line;
+            delay-ms: 400;
+        }
+    }
+}
+
+// One "now playing" card of the full-screen player: the disc (cover, or a record when there is none) with the title,
+// artist and badges under it. Two of them trade places when one track crossfades into the next.
+component NowCard inherits Rectangle {
+    in property <TrackItem> t;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> has-track: true;
+    in property <bool> still;
+    in property <length> disc;
+    in property <float> pulse: 1;
+    in property <angle> angle;
+    // the crossfade: horizontal offset and size of the disc, how visible the disc and the texts are
+    in property <length> dx;
+    in property <float> s: 1;
+    in property <float> disc-op: 1;
+    in property <float> text-op: 1;
+    in property <length> text-dx;
+    // room above the disc for its shadow (the stage clips)
+    property <length> top: root.disc * 0.12;
+    out property <length> content-h: root.top + root.disc + 34px + txt.preferred-height;
+    Rectangle {
+        x: (root.width - root.disc) / 2 + root.dx;
+        y: root.top;
+        width: root.disc;
+        height: root.disc;
+        opacity: root.disc-op;
+        property <length> d: self.width * root.pulse * root.s;
+        // the spinning disc gets a painted round shadow (a drop shadow would be a rectangle in snapshots)
+        if !root.still: Image {
+            width: parent.d * 1.5;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 + parent.d * 0.05;
+            source: Shapes.shadow(round(root.disc * 1.5 / 1px));
+        }
+        Rectangle {
+            width: parent.d;
+            height: parent.d;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: root.still ? 22px : self.width / 2;
+            drop-shadow-blur: root.still ? 60px : 0px;
+            drop-shadow-offset-y: 26px;
+            drop-shadow-color: root.still ? #000000cc : #00000000;
+            // no cover and spinning: a black record with the placeholder as its label
+            if !root.still && !root.has-cover: Image {
+                width: parent.width;
+                height: parent.height;
+                source: Shapes.vinyl(root.t.art, round(root.disc / 1px));
+                transform-rotation: root.angle;
+            }
+            if !root.still && !root.has-cover: Image {
+                width: parent.width;
+                height: parent.height;
+                source: Shapes.sheen(round(root.disc / 1px));
+            }
+            if root.still || root.has-cover: Cover {
+                width: parent.width;
+                height: parent.height;
+                radius: root.still ? 22px : parent.width / 2;
+                image: root.cover;
+                has-image: root.has-cover;
+                art: root.t.art;
+                transform-rotation: root.still ? 0deg : root.angle;
+            }
+            // grooves and the spindle
+            if !root.still && root.has-cover: Rectangle {
+                border-radius: parent.width / 2;
+                background: @radial-gradient(circle, #00000000 0%, #00000000 52%, #0000002e 60%, #00000000 64%, #00000024 74%, #00000000 80%, #0000002a 92%, #00000000 100%);
+            }
+            if !root.still && root.has-cover: Rectangle {
+                width: parent.width * 0.15;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: #0b0e14;
+                border-width: 6px;
+                border-color: #ffffff14;
+            }
+            Rectangle { border-radius: parent.border-radius; border-width: 1px; border-color: #ffffff1c; }
+        }
+    }
+    Rectangle {
+        x: root.text-dx;
+        y: root.top + root.disc + 34px;
+        width: root.width;
+        height: txt.preferred-height;
+        opacity: root.text-op;
+        txt := VerticalLayout {
+            Marquee {
+                text: root.has-track ? root.t.title : "Nothing playing";
+                font-family: Theme.head;
+                font-size: 34px;
+                font-weight: 700;
+                active: true;
+                delay-ms: 0;
+                use-elide: false;
+                align: center;
+            }
+            Rectangle { height: 6px; }
+            Marquee { text: Fmt.who(root.t.artist, root.t.genre); font-size: 16px; tcolor: Theme.dim; active: true; delay-ms: 0; align: center; visible: Fmt.who(root.t.artist, root.t.genre) != ""; height: Fmt.who(root.t.artist, root.t.genre) != "" ? 23px : 0px; }
+            Rectangle { height: 16px; }
+            HorizontalLayout {
+                alignment: center;
+                // as wide as its badges on one line, so the row sits centred under the title
+                bdg := WrapBadges { width: min(min(560px, root.width - 40px), self.line-w); t: root.t; height: self.content-h; }
+            }
+        }
+    }
+}
+
+// A button that is on or off (a check box in front of its text), the same size as Btn.
+component ToggleBtn inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked();
+    height: 40px;
+    width: tb-row.preferred-width + 32px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: root.on ? #2fe6c066 : Theme.line2;
+    background: root.on ? (tb-ta.has-hover ? #2fe6c026 : #2fe6c01a) : (tb-ta.has-hover ? #ffffff12 : #ffffff0b);
+    animate background, border-color { duration: Motion.fast; }
+    tb-row := HorizontalLayout {
+        x: 16px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 5px;
+                border-width: 1.5px;
+                border-color: root.on ? Theme.teal : Theme.dim;
+                background: root.on ? Theme.teal : transparent;
+                animate background, border-color { duration: Motion.fast; }
+                if root.on: Ico { source: Icons.check; size: 12px; colorize: #04101c; }
+            }
+        }
+        Text { text: root.text; font-size: 14px; font-weight: 600; color: root.on ? #9fe9d6 : Theme.text; vertical-alignment: center; }
+    }
+    tb-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// A row of the shortcuts page: a group heading, or an action with its key (split into parts for the key caps).
+export struct ShortcutRow { header: bool, id: string, label: string, keys: [string], changed: bool }
+
+// A settings row with a title, a line of explanation and a button on the right.
+component ActionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <string> button;
+    callback clicked();
+    // the same room as an OptionRow, so both line up in one card
+    height: ar-row.preferred-height;
+    ar-row := HorizontalLayout {
+        padding-top: 13px;
+        padding-bottom: 13px;
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 24px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 5px;
+            Text { text: root.title; font-size: 14px; font-weight: 600; color: Theme.text; }
+            Text { text: root.text; font-size: 12.5px; color: Theme.dim; wrap: word-wrap; }
+        }
+        VerticalLayout { alignment: center; Btn { text: root.button; has-icon: false; clicked => { root.clicked(); } } }
+    }
+}
+
+// A settings section: a small heading over a card of rows.
+component SettingsCard inherits Rectangle {
+    in property <string> title;
+    height: sc-col.preferred-height;
+    sc-col := VerticalLayout {
+        spacing: 8px;
+        Text { text: root.title; font-family: Theme.head; font-size: 12px; font-weight: 600; letter-spacing: 1.8px; color: Theme.dim; }
+        Rectangle {
+            height: sc-in.preferred-height;
+            border-radius: 16px;
+            background: #10131bb8;
+            border-width: 1px;
+            border-color: Theme.line;
+            sc-in := VerticalLayout {
+                padding-top: 4px;
+                padding-bottom: 4px;
+                @children
+            }
+        }
+    }
+}
+
+// A text field in the settings: a label, the box, an optional hint under it.
+component SetField inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> value;
+    in property <bool> secret;
+    callback edited(string);
+    height: sf-col.preferred-height;
+    sf-col := VerticalLayout {
+        padding-top: 12px;
+        padding-bottom: 10px;
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 6px;
+        Text { text: root.label; font-size: 13px; font-weight: 600; color: Theme.text; }
+        Rectangle {
+            height: 36px;
+            border-radius: 10px;
+            background: #ffffff08;
+            border-width: 1px;
+            border-color: sf-in.has-focus ? #2fe6c066 : Theme.line2;
+            sf-in := TextInput {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.value;
+                font-size: 13px;
+                color: Theme.text;
+                selection-background-color: #2fe6c055;
+                single-line: true;
+                input-type: root.secret ? InputType.password : InputType.text;
+                edited => { root.edited(self.text); }
+            }
+        }
+        if root.hint != "": Text { text: root.hint; font-size: 11px; color: Theme.faint; wrap: word-wrap; }
+    }
+}
+
+// The quality filter's button: a tiny "FLAC" badge (the thing it filters by), teal while the filter is on.
+component QualityBtn inherits Rectangle {
+    in property <bool> on;
+    in property <string> tip;
+    in property <string> label: "FLAC";
+    callback clicked();
+    width: qb-t.preferred-width + 18px;
+    height: 36px;
+    Rectangle {
+        width: qb-t.preferred-width + 10px;
+        height: 17px;
+        border-radius: 5px;
+        border-width: 1.5px;
+        border-color: root.on ? Theme.teal : (qb-ta.has-hover ? Theme.text : Theme.dim);
+        background: root.on ? #2fe6c022 : transparent;
+        animate border-color, background { duration: Motion.fast; }
+        // capitals have no descenders: centred by the font's metrics they sit low, so 1 px up
+        qb-t := Text {
+            y: (parent.height - self.height) / 2 - 1px;
+            text: root.label;
+            font-family: Theme.head;
+            font-size: 9.5px;
+            font-weight: 800;
+            color: root.on ? Theme.teal : (qb-ta.has-hover ? Theme.text : Theme.dim);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    qb-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if self.has-hover && root.tip != "" {
+                Tip.text = root.tip;
+                Tip.x = root.absolute-position.x + root.width / 2;
+                Tip.y = root.absolute-position.y + root.height + 6px;
+                Tip.show = true;
+            } else if Tip.text == root.tip {
+                Tip.show = false;
+            }
+        }
+    }
+}
+
+export struct QfChip { label: string, on: bool }
+
+// A small choice chip of the quality filter box.
+component QfPill inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked();
+    height: 28px;
+    min-width: qp-t.preferred-width + 20px;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: root.on ? #2fe6c066 : Theme.line2;
+    background: root.on ? (qp-ta.has-hover ? #2fe6c030 : #2fe6c01f) : (qp-ta.has-hover ? #ffffff14 : #ffffff08);
+    animate background, border-color { duration: Motion.fast; }
+    qp-t := Text { text: root.text; font-size: 12px; font-weight: 600; color: root.on ? #9fe9d6 : Theme.dim; horizontal-alignment: center; vertical-alignment: center; }
+    qp-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component QfHead inherits Text {
+    font-family: Theme.head;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 1.6px;
+    color: Theme.faint;
+}
+
+// the list views' column heads (the same widths as TrackRow's columns)
+component ListHead inherits HorizontalLayout {
+    in property <int> view;
+    in property <length> c-title;
+    in property <length> c-artist;
+    in property <length> c-badges;
+    height: 26px;
+    padding-left: 12px;
+    padding-right: 12px;
+    spacing: 14px;
+    Text { width: 34px; text: "#"; horizontal-alignment: right; vertical-alignment: center; font-family: Theme.head; font-size: 11px; font-weight: 600; color: Theme.faint; }
+    Rectangle { width: root.view == 1 ? 44px : 0px; }
+    Text { width: root.c-title; text: root.view == 1 ? "TITLE" : "TITLE"; vertical-alignment: center; font-family: Theme.head; font-size: 11px; font-weight: 600; letter-spacing: 1.4px; color: Theme.faint; }
+    Text { width: root.c-artist; text: root.view == 1 ? "" : "ARTIST"; vertical-alignment: center; font-family: Theme.head; font-size: 11px; font-weight: 600; letter-spacing: 1.4px; color: Theme.faint; }
+    Text { width: root.c-badges; text: "QUALITY"; vertical-alignment: center; font-family: Theme.head; font-size: 11px; font-weight: 600; letter-spacing: 1.4px; color: Theme.faint; }
+    Text { width: 56px; text: "BPM"; horizontal-alignment: right; vertical-alignment: center; font-family: Theme.head; font-size: 11px; font-weight: 600; letter-spacing: 1.4px; color: Theme.faint; }
+    Text { width: 64px; text: "LUFS"; horizontal-alignment: right; vertical-alignment: center; font-family: Theme.head; font-size: 11px; font-weight: 600; letter-spacing: 1.4px; color: Theme.faint; }
+    Text { width: 60px; text: "TIME"; horizontal-alignment: right; vertical-alignment: center; font-family: Theme.head; font-size: 11px; font-weight: 600; letter-spacing: 1.4px; color: Theme.faint; }
+}
+
+export component MainWindow inherits Window {
+    title: "TVIMP";
+    icon: @image-url("../../../assets/app-64.png");
+    preferred-width: 1920px;
+    preferred-height: 1080px;
+    min-width: 1100px;
+    min-height: 680px;
+    background: Theme.bg;
+    default-font-family: Theme.body;
+    default-font-size: 14px;
+
+    // ---- library state
+    in property <bool> has-library: true;
+    in property <[TreeRow]> tree;
+    in property <[TreeRow]> pinned;
+    in property <[TreeRow]> playlists;
+    in property <string> scan-title;
+    in property <string> scan-detail;
+    in property <float> scan-progress;
+    in property <bool> scan-visible;
+    in property <bool> scan-paused;
+
+    // ---- centre
+    in property <[string]> crumbs;
+    in-out property <string> query;
+    in property <int> view; // 0 cards, 1 list, 2 compact
+    in property <bool> searching;
+    in property <string> hero-eyebrow: "Folder";
+    in property <string> hero-title;
+    in property <string> hero-meta;
+    in property <[image]> mosaic;
+    // distinct covers found for the folder (decides mosaic vs single), which of them are loaded, the folder's own art
+    in property <int> mosaic-total;
+    in property <[bool]> mosaic-ready;
+    in property <Art> hero-art;
+    in property <bool> hero-pinned;
+    in property <[SubItem]> subs;
+    in property <[ChipSection]> chip-secs;
+    // Spotify-like links: a card / title opens the track's album, an artist name the artist (false = shown already)
+    callback card-open(int) -> bool;
+    // the quality filter (bottom right of the library)
+    in property <bool> qf-on;
+    in property <bool> qf-active;
+    in property <[QfChip]> qf-formats;
+    in property <bool> qf-lossless;
+    in property <int> qf-bits;
+    in property <int> qf-rate;
+    in property <int> qf-hidden;
+    in property <string> qf-summary;
+    in-out property <bool> qf-open;
+    in-out property <bool> norm-open;
+    // the compact rack above the player bar (every knob as a horizontal slider)
+    in-out property <bool> rack-open;
+    // Discord and Last.fm (settings, System page)
+    in property <bool> discord-on;
+    in property <string> discord-app-id;
+    in property <bool> discord-covers;
+    callback discord-covers-toggle(bool);
+    in property <bool> lastfm-on;
+    in property <string> lastfm-key;
+    in property <string> lastfm-secret;
+    in property <string> lastfm-user;
+    in property <string> lastfm-status;
+    in property <bool> lastfm-waiting;
+    callback discord-toggle(bool);
+    callback discord-app-id-edited(string);
+    callback lastfm-toggle(bool);
+    callback lastfm-key-edited(string);
+    callback lastfm-secret-edited(string);
+    callback lastfm-connect();
+    callback lastfm-disconnect();
+    callback qf-toggle();
+    callback qf-format(int);
+    callback qf-lossless-toggle();
+    callback qf-set-bits(int);
+    callback qf-set-rate(int);
+    callback qf-reset();
+    callback qf-refresh();
+    callback artist-open(int) -> bool;
+    callback np-album();
+    // the playing track is in Liked songs
+    in property <bool> np-loved;
+    callback toggle-love();
+    callback np-artist();
+    in property <[TrackItem]> tracks;
+    // every page's own list (see Pane); the one on screen is `active-pane` (`tracks` is its rows too)
+    in property <[Pane]> panes;
+    in property <[PaneShape]> pane-shapes;
+    // an artist's page: 0 their tracks, 1 their albums (-1: not an artist)
+    in property <int> artist-tab: -1;
+    // Wrapped: 0 this month, 1 this year, 2 all time (-1: another page); 10 export, 11 the history file
+    in property <int> wrapped-period: -1;
+    callback wrapped-set(int);
+    callback artist-tab-set(int);
+    in property <int> active-pane;
+    in property <string> sort-label: "Name";
+    in property <string> empty-text;
+    in-out property <length> scroll-y;
+
+    // ---- now playing
+    in property <bool> has-track;
+    in property <TrackItem> np;
+    in property <image> np-cover;
+    in property <bool> np-has-cover;
+    // the track before, fading out over the new one on the card (np-swap: on for a moment at the change)
+    in property <TrackItem> np-old;
+    in property <image> np-old-cover;
+    in property <bool> np-old-has-cover;
+    in property <bool> np-swap;
+    // the fade's length is its own property, set before np-swap changes (0 when the old picture appears, 500 when
+    // it fades): an animation whose duration depends on the switched value itself did not run
+    in property <int> np-fade-ms;
+    property <float> np-old-op: np-swap ? 1 : 0;
+    animate np-old-op { duration: root.np-fade-ms * 1ms; easing: ease-in-out; }
+    in property <bool> playing;
+    in property <float> position;
+    in property <string> elapsed: "0:00";
+    in property <string> total: "0:00";
+    in property <float> total-secs;
+    in property <bool> shuffle;
+    in property <int> repeat; // 0 off, 1 all, 2 one
+    in property <float> volume: 1;
+    in property <bool> muted;
+    in property <string> output-text;
+    in property <string> output-detail;
+    in property <int> fidelity; // 0 nothing, 1 bit-perfect, 2 lossy source, 3 not bit-perfect
+    in property <string> norm-text;
+    in property <string> chip-text: "Bit-perfect";
+    in property <[OutputDevice]> devices;
+    in property <bool> bit-perfect: true;
+    in-out property <bool> output-open;
+    callback open-output();
+    callback pick-device(int);
+    callback set-bit-perfect(bool);
+    in property <string> xfade-text;
+    // Up next: only the rows on screen exist, in recycled slots (src/player.rs); all 250 rows as elements made every
+    // change of the queue rebuild and redraw them all (~50 ms whenever a cover arrived)
+    in property <[QueueSlot]> queue-slots;
+    in property <int> queue-count;
+    callback q-rows-needed(int, int);
+    in property <string> queue-summary;
+    in property <bool> bg-vis;
+    in property <image> bg-frame;
+
+    // ---- overlays
+    in-out property <bool> menu-open;
+    in-out property <length> menu-x;
+    in-out property <length> menu-y;
+    in property <[MenuItem]> menu-items;
+    in property <string> toast;
+    // font warm-up: one character of every script the library's names use, measured once (see `App::warm_fonts`)
+    in property <string> font-warm;
+    out property <length> font-warm-w: fw1.preferred-width + fw2.preferred-width + fw3.preferred-width;
+    fw1 := Text { visible: false; text: root.font-warm; font-size: 14px; font-weight: 500; }
+    fw2 := Text { visible: false; text: root.font-warm; font-size: 15px; font-weight: 700; }
+    fw3 := Text { visible: false; text: root.font-warm; font-size: 13px; font-weight: 600; }
+    in property <bool> content-shown: true;
+    // full-screen player
+    in property <image> fs-backdrop;
+    in property <image> fs-backdrop-b;
+    in property <bool> fs-backdrop-show-b;
+    in property <int> fs-backdrop-ms: 900;
+    in property <bool> fs-has-backdrop;
+    in property <bool> still-cover;
+    // the queue ran out: a radio from its last track keeps playing
+    in property <bool> autoplay;
+    callback out-autoplay(bool);
+    in property <bool> normalize: true;
+    in property <bool> gapless: true;
+    in property <float> crossfade-secs;
+    in property <bool> release-on-pause: true;
+    // the Up next list's smooth scroll
+    out property <length> q-max-y;
+    in-out property <length> q-scroll-target;
+    in-out property <length> q-scroll-pos;
+    in-out property <length> fs-scroll-target;
+    // stepped by src/scroll.rs like the library list
+    in-out property <length> fs-scroll-pos;
+    changed fs-scroll-target => { root.scroll-kick(); }
+    callback close-fullscreen();
+    callback stop();
+    callback reveal-current();
+    callback out-normalize(bool);
+    in property <bool> norm-album;
+    callback out-norm-album(bool);
+    // the loudness normalization aims for (LUFS); louder tracks are turned down to it
+    in property <float> norm-target: -14;
+    callback out-norm-target(float);
+    callback out-gapless(bool);
+    callback out-crossfade(float);
+    callback out-release(bool);
+    in-out property <bool> fs-open;
+    in-out property <bool> settings-open;
+    // the settings page: 0 playback, 1 library, 2 system, 3 shortcuts, 4 about
+    in-out property <int> settings-page;
+    in property <[ShortcutRow]> shortcuts;
+    in property <string> capturing;
+    in property <[string]> roots-list;
+    in property <string> app-version;
+    // updates (Settings > About)
+    in property <string> update-status;
+    in property <bool> update-ready;
+    in property <bool> update-auto;
+    callback update-check();
+    callback update-install();
+    callback update-auto-set(bool);
+    callback settings-close();
+    callback shortcut-change(string);
+    callback shortcut-reset(string);
+    callback remove-root-at(int);
+    callback rescan-library();
+    callback out-still-cover(bool);
+    callback open-link(string);
+    // system: the default player, Explorer's menu, the tray, staying on top
+    in property <bool> explorer-menu-on;
+    in property <bool> close-to-tray;
+    in property <bool> on-top;
+    in property <bool> is-default-player;
+    callback sys-make-default();
+    callback sys-explorer-menu(bool);
+    callback out-close-to-tray(bool);
+    callback out-on-top(bool);
+    // the settings page's wheel target and shown offset (stepped by src/scroll.rs)
+    in-out property <length> set-scroll-target;
+    in-out property <length> set-scroll;
+    changed set-scroll-target => { root.scroll-kick(); }
+    in-out property <bool> dlg-open;
+    in property <string> dlg-title;
+    in property <string> dlg-text;
+    in-out property <string> dlg-value;
+    in property <string> dlg-ok;
+    in property <bool> dlg-danger;
+    in property <bool> dlg-input;
+    // grey text after the input (the extension that stays when renaming)
+    in property <string> dlg-suffix;
+    callback dlg-accept(string);
+    callback dlg-cancel();
+    in-out property <bool> props-open;
+    in property <string> props-title;
+    in property <[PropField]> props-fields;
+    in property <[PropInfo]> props-info;
+    in property <bool> props-busy;
+    callback props-edit(int, string);
+    callback props-save();
+    callback props-close();
+
+    callback add-root();
+    callback tree-click(int);
+    callback tree-toggle(int);
+    callback tree-menu(int, length, length);
+    callback pinned-click(int);
+    callback playlist-click(int);
+    callback new-playlist();
+    callback import-playlist();
+    callback search(string);
+    callback set-view(int);
+    callback play-folder();
+    callback shuffle-folder();
+    callback queue-folder();
+    callback toggle-pin();
+    callback open-sub(int);
+    callback crumb-click(int);
+    callback play-track(int);
+    callback track-menu(int, length, length);
+    callback fullscreen-track(int);
+    callback rows-needed(int, int);
+    callback cycle-sort();
+    callback sort-menu(length, length);
+    callback toggle-play();
+    callback next();
+    callback prev();
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback seek(float);
+    callback set-volume(float);
+    callback toggle-mute();
+    callback queue-click(int);
+    callback open-fullscreen();
+    callback open-mini();
+    callback toggle-bg-vis();
+    callback open-settings();
+    callback open-shortcuts();
+    callback toggle-scan-pause();
+    callback menu-pick(string);
+    callback key(string, bool, bool, bool) -> bool;
+    callback nav(int);
+    callback hero-action(string);
+    // crossfade: the bar shows both tracks in a row (xf-*), the full-screen cards trade places (swap)
+    in property <bool> xf-active;
+    in property <float> xf-pos;
+    in property <float> xf-a;
+    in property <float> xf-b;
+    in property <float> xf-total-secs;
+    in property <float> xf-start-secs;
+    in property <string> xf-label;
+    in property <string> xf-title-a;
+    in property <string> xf-title-b;
+    property <float> xf-mix: root.xf-active ? 1 : 0;
+    animate xf-mix { duration: 450ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    in property <bool> xf-going;
+    in property <float> xf-secs: 6;
+    in property <int> xf-back-ms;
+    // how long the next change of `swap` takes: set by Rust before `xf-going` flips (an animation reads its duration
+    // before the change, so a duration that depended on xf-going used the old value)
+    in property <int> xf-anim-ms;
+    changed playing => { PlayState.playing = self.playing; }
+    // the disc pulses with the bass (a switch in Output); never while a crossfade moves the discs
+    in property <bool> disc-pulse: true;
+    callback out-disc-pulse(bool);
+    in property <TrackItem> prev-np;
+    in property <image> prev-np-cover;
+    in property <bool> prev-np-has-cover;
+    out property <float> swap: root.xf-going ? 1 : 0;
+    animate swap { duration: root.xf-anim-ms * 1ms; easing: ease-in-out; }
+    pure function ss(x: float) -> float {
+        let c = clamp(x, 0, 1);
+        return c * c * (3 - 2 * c);
+    }
+    // what a point of the seek bar means: one track's time, or (both in a row) the time in the track under it
+    pure function seek-label(v: float) -> string {
+        if root.xf-mix < 0.5 {
+            return Fmt.time(v * root.total-secs);
+        }
+        let c = v * root.xf-total-secs;
+        if c < root.xf-start-secs {
+            return Fmt.time(c);
+        }
+        return Fmt.time(c - root.xf-start-secs);
+    }
+    // lyrics of the playing track (right panel tab)
+    in property <bool> has-lyrics;
+    in property <bool> lyrics-synced;
+    in property <[string]> lyrics;
+    in property <int> lyrics-line: -1;
+    in-out property <int> right-tab;
+    // the heading above the tracks / cards, and whether the sort dropdown applies here
+    in property <string> section-label: "TRACKS";
+    // the folder has subfolders; their tracks are listed here too
+    in property <bool> has-subs;
+    in property <bool> flatten;
+    callback toggle-flatten();
+    in property <bool> can-sort: true;
+    // sleep timer / stop after this track
+    in property <bool> stop-after;
+    in property <string> sleep-label;
+    callback sleep-menu(length, length);
+    // keyboard selection: scroll a row into view
+    public function reveal-row(r: int) {
+        let top = root.tracks-top + floor(r / root.cols) * root.row-h;
+        root.scroll-instant = false;
+        if top < root.scroll-target + 40px {
+            root.scroll-target = max(0px, top - 40px);
+        } else if top + root.row-h > root.scroll-target + flick.height - 10px {
+            root.scroll-target = min(root.max-scroll, top + root.row-h - flick.height + 10px);
+        }
+    }
+    // selection (Ctrl / Shift click) and the queue view's remove / drag
+    callback select-row(int, bool, bool);
+    callback queue-remove(int);
+    callback queue-move(int, int);
+    property <int> drag-row: -1;
+    property <length> drag-dy;
+    property <int> drag-target: clamp(root.drag-row + round(root.drag-dy / root.row-h), 1, root.tracks.length - 1);
+    in property <int> hero-kind;
+    in property <int> nav-active: 1;
+
+    // ---- layout of the centre (cards / rows); Rust is told which rows are on screen
+    // responsive: narrower sidebar below 1500 px, narrower right panel below 1680 px, none below 1360 px
+    // the window size is copied after it changes, so the panel widths do not feed back into the window's own layout
+    property <length> win-w: 1920px;
+    property <length> win-h: 1080px;
+    changed width => { root.win-w = self.width; }
+    changed height => { root.win-h = self.height; }
+    property <length> side-w: root.win-w >= 1500px ? 300px : 248px;
+    property <length> right-w: root.win-w >= 1680px ? 400px : root.win-w >= 1360px ? 330px : 0px;
+    property <length> bar-side-w: min(450px, root.win-w * 0.27);
+    property <length> cover-size: max(120px, min(root.right-w - 44px, (root.win-h - 92px) * 0.42));
+    // the centre's width, copied only when it really changes: read straight from the layout, every relayout of the
+    // window (a new page title, the folder tree) marked it changed, and every card on screen was drawn again (15 ms)
+    property <length> center-w-now: mid.width - 56px;
+    property <length> center-w: 0px;
+    changed center-w-now => {
+        if root.center-w != root.center-w-now {
+            root.center-w = root.center-w-now;
+        }
+    }
+    property <length> gap: 18px;
+    out property <int> cols: view == 0 ? max(1, floor((center-w + gap) / (212px + gap))) : 1;
+    property <length> card-w: (center-w - (cols - 1) * gap) / cols;
+    // cards: cover + title + artist + badges (3 lines, 4 on narrow cards)
+    // the cards of artists and lists carry one line of badges, tracks and albums three
+    in property <int> badge-lines: 3;
+    // the most rows the list can show at once (Rust makes that many row slots up front)
+    out property <int> rows-fit: ceil(flick.height / row-h) + 8;
+    out property <length> row-h: view == 0 ? card-w + (searching ? 168px : 148px) + (card-w < 200px ? 27px : 0px) - (3 - badge-lines) * 24px + gap : view == 1 ? (searching ? 74px : 62px) : 38px;
+    property <int> row-count: ceil(tracks.length / cols);
+    property <int> sub-cols: max(1, floor((center-w + 12px) / (292px)));
+    property <length> sub-w: (center-w - (sub-cols - 1) * 12px) / sub-cols;
+    out property <length> subs-h: subs.length == 0 ? 0 : searching && chip-secs.length > 0 ? sec-top(chip-secs.length) + 4px : ceil(subs.length / sub-cols) * 72px + 10px;
+    // search results: each section is a heading and its chips (at most five sections)
+    pure function sec-h(k: int) -> length {
+        return k < root.chip-secs.length ? 40px + ceil(root.chip-secs[k].count / root.sub-cols) * 72px + 8px : 0px;
+    }
+    pure function sec-top(k: int) -> length {
+        return (k > 0 ? sec-h(0) : 0px) + (k > 1 ? sec-h(1) : 0px) + (k > 2 ? sec-h(2) : 0px) + (k > 3 ? sec-h(3) : 0px) + (k > 4 ? sec-h(4) : 0px);
+    }
+    // a search's header is short (no buttons); Wrapped uses the search's sections but has a full header with buttons
+    out property <length> hero-h: searching && wrapped-period < 0 ? 140px : 210px;
+    property <length> head-h: tracks.length == 0 ? 0px : view == 0 ? 46px : 78px;
+    property <length> tracks-top: hero-h + subs-h + head-h;
+    property <length> content-h: tracks-top + row-count * row-h + 28px;
+    // three rows built beyond each edge: new rows (and their covers) are ready before they scroll in, so scrolling
+    // does not stall on creating them
+    // the rows actually on screen (first-row / last-row add three either way)
+    out property <int> vis-first: max(0, floor((-flick.viewport-y - tracks-top) / row-h));
+    out property <int> vis-last: min(row-count - 1, floor((-flick.viewport-y + flick.height - tracks-top) / row-h));
+    out property <int> first-row: max(0, floor((-flick.viewport-y - tracks-top) / row-h) - 3);
+    out property <int> last-row: min(row-count - 1, floor((-flick.viewport-y + flick.height - tracks-top) / row-h) + 3);
+    // list columns
+    // list: # | cover | title with artist under it | quality | BPM | LUFS | time; compact adds an artist column
+    property <length> list-w: center-w - 24px - 34px - (view == 1 ? 44px : 0px) - 56px - 64px - 60px - 14px * 7;
+    // the badges get their full width first (about 250 px), the title the rest
+    property <length> c-badges: view == 1 ? clamp(list-w * 0.4, min(256px, list-w * 0.6), list-w * 0.6) : clamp(list-w * 0.42, min(256px, list-w * 0.55), list-w * 0.55);
+    property <length> c-title: view == 1 ? list-w - c-badges : (list-w - c-badges) * 0.62;
+    property <length> c-artist: view == 1 ? 0px : (list-w - c-badges) * 0.38;
+    changed first-row => { root.rows-needed(root.first-row, root.last-row); }
+    changed last-row => { root.rows-needed(root.first-row, root.last-row); }
+    changed cols => { root.rows-needed(root.first-row, root.last-row); }
+    changed scroll-y => { root.scroll-target = 0px; }
+    // a new folder / search starts at the top, at once (no glide from far below)
+    in-out property <bool> scroll-instant;
+    // the shown positions follow their targets on a spring stepped before every frame (src/scroll.rs); a new target
+    // wakes the frames up
+    callback scroll-kick();
+    // a list or panel took a wheel step (knobs under the pointer leave the wheel to it for a moment, see WheelLatch)
+    callback wheel-used();
+    changed scroll-target => { root.scroll-kick(); }
+    changed q-scroll-target => { root.scroll-kick(); }
+    public function reset-scroll() {
+        root.scroll-instant = true;
+        root.scroll-target = 0px;
+    }
+    out property <length> max-scroll: max(0px, root.content-h - flick.height);
+    in-out property <length> scroll-target;
+    // the scrollbar lights up while scrolling; a one-shot timer turns it off again (no constant redraws)
+    property <bool> scrolling;
+    scroll-idle := Timer {
+        interval: 900ms;
+        running: false;
+        triggered => {
+            root.scrolling = false;
+            self.running = false;
+        }
+    }
+    // the shown offset (set by src/scroll.rs every frame while it moves)
+    in-out property <length> scroll-pos;
+
+    // the blurred background visualizer
+    if root.bg-vis: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.bg-frame;
+        image-fit: fill;
+        opacity: 0.85;
+    }
+
+    fs := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape && root.auto-list >= 0 {
+                root.auto-list = -1;
+                return accept;
+            }
+            // Escape closes what is on top: a box above the player bar, then the settings
+            if e.text == Key.Escape && (root.qf-open || root.norm-open || root.rack-open) {
+                root.qf-open = false;
+                root.norm-open = false;
+                root.rack-open = false;
+                return accept;
+            }
+            if e.text == Key.Escape && root.settings-open && root.capturing == "" {
+                root.settings-close();
+                return accept;
+            }
+            if root.key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt) { return accept; }
+            return reject;
+        }
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // ================= sidebar
+            Rectangle {
+                width: root.side-w;
+                visible: !Bench.has(64);
+                background: Theme.see-through ? #070a0fa8 : Theme.panel;
+                Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+                VerticalLayout {
+                    HorizontalLayout {
+                        padding: 22px;
+                        padding-bottom: 18px;
+                        spacing: 11px;
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            border-radius: 9px;
+                            drop-shadow-blur: 18px;
+                            drop-shadow-offset-y: 6px;
+                            drop-shadow-color: #8455ff44;
+                            BrandFill { width: parent.width; height: parent.height; radius: 9px; }
+                            Ico { source: Icons.audio-waveform; size: 17px; colorize: #ffffff; }
+                        }
+                        Text { text: "TVIMP"; font-family: Theme.head; font-size: 21px; font-weight: 700; letter-spacing: 1.7px; color: Theme.text; vertical-alignment: center; }
+                    }
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 2px;
+                        NavItem { text: "Home"; icon: Icons.headphones; key: "Ctrl 0"; on: root.nav-active == 7; clicked => { root.nav(7); } }
+                        NavItem { text: "Library"; icon: Icons.library; key: "Ctrl 1"; on: root.nav-active == 1; clicked => { root.nav(1); } }
+                        NavItem { text: "Queue"; icon: Icons.list-music; key: "Ctrl 2"; on: root.nav-active == 2; clicked => { root.nav(2); } }
+                        NavItem { text: "Albums"; icon: Icons.disc-3; key: "Ctrl 3"; on: root.nav-active == 3; clicked => { root.nav(3); } }
+                        NavItem { text: "Artists"; icon: Icons.user-round; key: "Ctrl 4"; on: root.nav-active == 4; clicked => { root.nav(4); } }
+                        NavItem { text: "Smart lists"; icon: Icons.sparkles; key: "Ctrl 5"; on: root.nav-active == 5; clicked => { root.nav(5); } }
+                        NavItem { text: "Wrapped"; icon: Icons.history; key: "Ctrl 6"; on: root.nav-active == 6; clicked => { root.nav(6); } }
+                        NavItem { text: "Sound"; icon: Icons.sliders-horizontal; key: "E"; clicked => { root.open-fullscreen(); } }
+                        NavItem { text: "Shortcuts"; icon: Icons.keyboard; key: "?"; clicked => { root.open-shortcuts(); } }
+                        NavItem { text: "Settings"; icon: Icons.settings; key: "Ctrl ,"; on: root.settings-open && root.settings-page != 3; clicked => { root.open-settings(); } }
+                    }
+                    if root.pinned.length > 0: SectionHead { text: "PINNED"; has-icon: false; }
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        for p in root.pinned: TreeItem { data: p; clicked(f) => { root.pinned-click(f); } }
+                    }
+                    SectionHead { text: "FOLDERS"; icon: Icons.folder-plus; tip: "Add a library folder"; clicked => { root.add-root(); } }
+                    // small minimums: in a low window the lists shrink (and scroll) instead of pushing the player bar off
+                    tree-box := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 64px;
+                    tree-view := ListView {
+                        width: parent.width;
+                        height: parent.height;
+                        for r in root.tree: HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            TreeItem {
+                                data: r;
+                                clicked(f) => { root.tree-click(f); }
+                                toggle(f) => { root.tree-toggle(f); }
+                                menu(f, x, y) => { root.tree-menu(f, x, y); }
+                            }
+                        }
+                    }
+                    if tree-view.viewport-height > tree-view.visible-height: Rectangle {
+                        y: parent.height - 22px;
+                        height: 22px;
+                        background: @linear-gradient(180deg, Theme.panel.transparentize(1) 0%, Theme.panel 100%);
+                    }
+                    }
+                    SectionHead { text: "PLAYLISTS"; icon: Icons.plus; tip: "New playlist"; icon2: Icons.folder-input; tip2: "Import playlists (M3U)"; clicked => { root.new-playlist(); } clicked2 => { root.import-playlist(); } }
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: root.playlists.length > 0 ? 16px : 0px;
+                        for p in root.playlists: TreeItem { data: p; clicked(f) => { root.playlist-click(f); } }
+                    }
+                    // the empty hint lines up with the section heading (24 px), not with the rows
+                    HorizontalLayout {
+                        visible: root.playlists.length == 0;
+                        height: root.playlists.length == 0 ? 20px : 0px;
+                        padding-left: 24px;
+                        padding-right: 18px;
+                        Text { text: "No playlists yet"; font-size: 13px; color: Theme.faint; vertical-alignment: center; }
+                    }
+                    Rectangle { height: root.playlists.length == 0 ? 12px : 0px; }
+                    // analysis progress: the card's height comes from its content (14 px inside, 14 px around)
+                    if root.scan-visible: VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 10px;
+                        padding-bottom: 14px;
+                        Rectangle {
+                            height: scan-col.preferred-height;
+                            border-radius: 14px;
+                            background: Theme.card;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            scan-col := VerticalLayout {
+                                padding: 14px;
+                                padding-top: 12px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout { alignment: center; Ico { source: Icons.activity; size: 15px; colorize: Theme.teal; } }
+                                    Text { text: root.scan-title; font-size: 13px; font-weight: 600; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                                    IconBtn { icon: root.scan-paused ? Icons.play : Icons.pause; size: 22px; icon-size: 14px; boxed: false; tip: root.scan-paused ? "Resume analysis" : "Pause analysis"; clicked => { root.toggle-scan-pause(); } }
+                                }
+                                Text { text: root.scan-detail; font-size: 12px; color: Theme.faint; overflow: elide; }
+                                Rectangle {
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: #ffffff12;
+                                    Rectangle {
+                                        x: 0;
+                                        width: parent.width * clamp(root.scan-progress, 0, 1);
+                                        border-radius: 2px;
+                                        BrandFill { width: parent.width; height: parent.height; radius: 2px; }
+                                        animate width { duration: Motion.slow; easing: Motion.out; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ================= centre
+            mid := Rectangle {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    // top bar
+                    HorizontalLayout {
+                        padding-left: 28px;
+                        padding-right: 28px;
+                        padding-top: 18px;
+                        padding-bottom: 14px;
+                        spacing: 14px;
+                        // a fixed share of the width, so the search field stays put whatever the path
+                        HorizontalLayout {
+                            width: clamp((root.win-w - root.side-w - root.right-w) * 0.3, 120px, 420px);
+                            spacing: 6px;
+                            for c[i] in root.crumbs: HorizontalLayout {
+                                spacing: 6px;
+                                if i > 0: VerticalLayout { alignment: center; Ico { source: Icons.chevron-right; size: 14px; colorize: Theme.faint; } }
+                                VerticalLayout {
+                                    alignment: center;
+                                    // parents stay short, the current folder gets the room
+                                    width: min(cm.natural + 1px, i == root.crumbs.length - 1 ? 220px : 110px);
+                                    cm := Marquee {
+                                        text: c;
+                                        font-size: 13px;
+                                        font-weight: i == root.crumbs.length - 1 ? 500 : 400;
+                                        tcolor: i == root.crumbs.length - 1 ? Theme.dim : Theme.faint;
+                                        active: cta.has-hover;
+                                        cta := TouchArea { mouse-cursor: pointer; clicked => { root.crumb-click(i); } }
+                                    }
+                                }
+                            }
+                            Rectangle { }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        search := Rectangle {
+                            horizontal-stretch: 30;
+                            max-width: 720px;
+                            min-width: 200px;
+                            height: 40px;
+                            border-radius: 12px;
+                            background: input.has-focus ? #ffffff0d : #ffffff09;
+                            border-width: 1px;
+                            border-color: input.has-focus ? #2fe6c066 : Theme.line2;
+                            drop-shadow-blur: input.has-focus ? 12px : 0;
+                            drop-shadow-color: #2fe6c018;
+                            animate background, border-color { duration: Motion.fast; }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                VerticalLayout { alignment: center; Ico { source: Icons.search; colorize: Theme.faint; } }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    input := TextInput {
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        text <=> root.query;
+                                        font-size: 15px;
+                                        font-weight: 500;
+                                        color: Theme.text;
+                                        selection-background-color: #2fe6c055;
+                                        single-line: true;
+                                        edited => { root.search(self.text); }
+                                        key-pressed(e) => {
+                                            if e.text == Key.Escape {
+                                                self.text = "";
+                                                root.search("");
+                                                fs.focus();
+                                                return accept;
+                                            }
+                                            // Alt+Left / Alt+Right go back / forward from here too
+                                            if e.modifiers.alt && (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                                                if root.key(e.text, false, false, true) {
+                                                    return accept;
+                                                }
+                                            }
+                                            return reject;
+                                        }
+                                    }
+                                    if root.query == "": Text {
+                                        text: search.width < 520px ? "Search the library" : "Search the library: title, artist, album, file name";
+                                        font-size: 15px;
+                                        font-weight: 500;
+                                        color: Theme.faint;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        width: parent.width;
+                                    }
+                                }
+                                if root.query != "": IconBtn { y: 8px; icon: Icons.x; size: 28px; icon-size: 15px; boxed: false; clicked => { input.text = ""; root.search(""); } }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: kbd.preferred-width + 12px;
+                                        height: 22px;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.line2;
+                                        kbd := Text { text: "Ctrl K"; font-size: 11px; font-weight: 600; color: Theme.faint; }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 122px;
+                            height: 40px;
+                            border-radius: 11px;
+                            background: #ffffff08;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            HorizontalLayout {
+                                padding: 3px;
+                                for v[i] in [Icons.layout-grid, Icons.list, Icons.rows-3]: Rectangle {
+                                    border-radius: 8px;
+                                    background: root.view == i ? #ffffff14 : transparent;
+                                    animate background { duration: Motion.fast; }
+                                    Ico { source: v; colorize: root.view == i ? Theme.text : Theme.faint; }
+                                    TouchArea { mouse-cursor: pointer; clicked => { root.set-view(i); } }
+                                }
+                            }
+                        }
+                        IconBtn { icon: Icons.sparkles; on: root.bg-vis; tip: "Background visualizer"; clicked => { root.toggle-bg-vis(); } }
+                        IconBtn { icon: Icons.settings; tip: "Settings"; clicked => { root.open-settings(); } }
+                    }
+                    // scrolling content
+                    // smooth scrolling: wheel steps move a target, the shown offset glides to it (like the main
+                    // window of naTiVeFS); the Flickable itself does not scroll
+                    wheel := TouchArea {
+                        vertical-stretch: 1;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.middle {
+                                root.auto-start(0, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                        scroll-event(e) => {
+                            root.scroll-instant = false;
+                            root.scroll-target = clamp(root.scroll-target - e.delta-y * 100 / 60, 0px, root.max-scroll);
+                            root.wheel-used();
+                            root.scrolling = true;
+                            scroll-idle.running = false;
+                            scroll-idle.running = true;
+                            return accept;
+                        }
+                        // not a Flickable: it would take the wheel itself (instant jumps); this clip is moved by the
+                        // smooth scroll above
+                        flick := Rectangle {
+                            width: parent.width;
+                            height: parent.height;
+                            clip: true;
+                            // a new folder / view fades in quickly
+                            opacity: root.content-shown ? 1 : 0;
+                            animate opacity { duration: root.content-shown ? 180ms : 0ms; easing: Motion.out; }
+                            property <length> viewport-y: -min(root.scroll-pos, root.max-scroll);
+                            Rectangle {
+                            y: flick.viewport-y;
+                            height: root.content-h;
+                            // hero
+                            Rectangle {
+                                visible: !Bench.has(128);
+                                x: 28px;
+                                y: 0;
+                                width: root.center-w;
+                                height: root.hero-h;
+                                HorizontalLayout {
+                                    spacing: 24px;
+                                    padding-top: 4px;
+                                    padding-bottom: 24px;
+                                    if !root.searching || root.wrapped-period >= 0: Rectangle {
+                                        width: 156px;
+                                        height: 156px;
+                                        y: parent.height - 156px - 24px;
+                                        // no clip: the round corners are in the pictures (one per mosaic tile)
+                                        // 4+ different covers: a 2x2 mosaic; 1-3: the first real cover; none: the folder's own
+                                        // typographic cover (real pictures always win over generated ones)
+                                        for m[i] in root.mosaic-total >= 4 ? [0, 1, 2, 3] : []: Cover {
+                                            x: mod(i, 2) * 78px;
+                                            y: floor(i / 2) * 78px;
+                                            width: 78px;
+                                            height: 78px;
+                                            radius: 18px;
+                                            corners: i == 0 ? 1 : i == 1 ? 2 : i == 2 ? 4 : 8;
+                                            image: root.mosaic[i];
+                                            has-image: root.mosaic-ready[i];
+                                            art: root.hero-art;
+                                        }
+                                        if root.mosaic-total < 4: Cover {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            radius: 18px;
+                                            image: root.mosaic-total > 0 ? root.mosaic[0] : root.np-cover;
+                                            has-image: root.mosaic-total > 0 && root.mosaic-ready[0];
+                                            art: root.hero-art;
+                                        }
+                                        Rectangle { border-radius: 18px; border-width: 1px; border-color: Theme.line2; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: end;
+                                        spacing: 6px;
+                                        Text { text: root.hero-eyebrow; font-family: Theme.head; font-size: 12px; font-weight: 600; letter-spacing: 2.2px; color: Theme.teal; }
+                                        Marquee { text: root.hero-title; font-family: Theme.head; font-size: 46px; font-weight: 700; active: true; delay-ms: 0; use-elide: false; }
+                                        Text { text: root.hero-meta; font-size: 14px; color: Theme.dim; }
+                                        // the buttons depend on what is shown: 0 folder, 2 queue, 3 playlist
+                                        if !root.searching || root.wrapped-period >= 0: HorizontalLayout {
+                                            padding-top: 10px;
+                                            spacing: 10px;
+                                            alignment: start;
+                                            if root.hero-kind != 2: Btn { text: "Play all"; icon: Icons.play; primary: true; clicked => { root.play-folder(); } }
+                                            Btn { text: root.hero-kind == 2 ? "Shuffle again" : "Shuffle"; icon: Icons.shuffle; clicked => { if root.hero-kind == 2 { root.hero-action("reshuffle"); } else { root.shuffle-folder(); } } }
+                                            if root.hero-kind != 2: Btn { text: "Add to queue"; icon: Icons.list-plus; clicked => { root.queue-folder(); } }
+                                            // an artist: their tracks, or their albums as cards
+                                            // Wrapped: the period, and the history itself (an open file)
+                                            if root.wrapped-period >= 0: ToggleBtn { text: "This month"; on: root.wrapped-period == 0; clicked => { root.wrapped-set(0); } }
+                                            if root.wrapped-period >= 0: ToggleBtn { text: "This year"; on: root.wrapped-period == 1; clicked => { root.wrapped-set(1); } }
+                                            if root.wrapped-period >= 0: ToggleBtn { text: "All time"; on: root.wrapped-period == 2; clicked => { root.wrapped-set(2); } }
+                                            if root.wrapped-period >= 0: Btn { text: "Export CSV"; icon: Icons.save; clicked => { root.wrapped-set(10); } }
+                                            if root.wrapped-period >= 0: Btn { text: "History file"; icon: Icons.folder-open; clicked => { root.wrapped-set(11); } }
+                                            if root.artist-tab >= 0: ToggleBtn { text: "Tracks"; on: root.artist-tab == 0; clicked => { root.artist-tab-set(0); } }
+                                            if root.artist-tab >= 0: ToggleBtn { text: "Albums"; on: root.artist-tab == 1; clicked => { root.artist-tab-set(1); } }
+                                            if root.hero-kind == 0: Btn { text: root.hero-pinned ? "Unpin" : "Pin"; icon: root.hero-pinned ? Icons.pin-off : Icons.pin; clicked => { root.toggle-pin(); } }
+                                            // every track below this folder, as if it had no subfolders (remembered)
+                                            if root.hero-kind == 0 && root.has-subs: ToggleBtn { text: "Unbox subfolders"; on: root.flatten; clicked => { root.toggle-flatten(); } }
+                                            if root.hero-kind == 2: Btn { text: "Save as playlist"; icon: Icons.save; clicked => { root.hero-action("save-queue"); } }
+                                            if root.hero-kind == 2: Btn { text: "Clear queue"; icon: Icons.x; clicked => { root.hero-action("clear"); } }
+                                            if root.hero-kind == 3: Btn { text: "Rename"; icon: Icons.pencil; clicked => { root.hero-action("rename"); } }
+                                            if root.hero-kind == 3: Btn { text: "Export"; icon: Icons.external-link; clicked => { root.hero-action("export"); } }
+                                            if root.hero-kind == 3: Btn { text: "Delete"; icon: Icons.trash-2; clicked => { root.hero-action("delete"); } }
+                                        }
+                                    }
+                                }
+                            }
+                            // subfolders
+                            for h[k] in root.searching ? root.chip-secs : []: Text {
+                                x: 28px;
+                                y: root.hero-h + root.sec-top(k);
+                                height: 40px;
+                                text: h.title;
+                                font-family: Theme.head;
+                                font-size: 13px;
+                                font-weight: 600;
+                                letter-spacing: 2px;
+                                color: Theme.dim;
+                                vertical-alignment: center;
+                            }
+                            for s[i] in root.subs: SubChip {
+                                visible: !Bench.has(8192);
+                                property <bool> in-secs: root.searching && root.chip-secs.length > 0;
+                                property <int> at: self.in-secs ? s.pos : i;
+                                x: 28px + mod(self.at, root.sub-cols) * (root.sub-w + 12px);
+                                y: root.hero-h + (self.in-secs ? root.sec-top(s.sec) + 40px : 0px) + floor(self.at / root.sub-cols) * 72px;
+                                width: root.sub-w;
+                                s: s;
+                                open(f) => { root.open-sub(f); }
+                                middle(x, y) => { root.auto-start(0, x, y); }
+                            }
+                            // tracks header
+                            if root.tracks.length > 0: HorizontalLayout {
+                                x: 28px;
+                                y: root.hero-h + root.subs-h;
+                                width: root.center-w;
+                                height: 40px;
+                                Text { text: root.section-label; font-family: Theme.head; font-size: 13px; font-weight: 600; letter-spacing: 2px; color: Theme.dim; vertical-alignment: center; }
+                                Rectangle { }
+                                if !root.searching && root.can-sort: HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout { alignment: center; Ico { source: Icons.arrow-down-wide-narrow; size: 15px; } }
+                                    Text {
+                                        text: root.sort-label;
+                                        font-size: 13px;
+                                        color: Theme.dim;
+                                        vertical-alignment: center;
+                                        // the menu's right edge lines up with this label's right edge
+                                        TouchArea { mouse-cursor: pointer; clicked => { root.sort-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height + 8px); } }
+                                    }
+                                }
+                            }
+                            // list views: column heads, aligned with TrackRow's columns
+                            if root.view != 0 && root.tracks.length > 0: Rectangle {
+                                x: 28px;
+                                y: root.hero-h + root.subs-h + 72px;
+                                width: root.center-w;
+                                height: 1px;
+                                background: Theme.line;
+                            }
+                            if root.view != 0 && root.tracks.length > 0: ListHead {
+                                x: 28px;
+                                y: root.hero-h + root.subs-h + 42px;
+                                width: root.center-w;
+                                view: root.view;
+                                c-title: root.c-title;
+                                c-artist: root.c-artist;
+                                c-badges: root.c-badges;
+                            }
+                            // the rows on screen (cards: `cols` per row), every page in its own list: a hidden page keeps
+                            // its rows and their pictures, so showing it again draws nothing new
+                            for p[pi] in root.panes: pg := Rectangle {
+                                visible: pi == root.active-pane && !Bench.has(16);
+                                // the page's own shape (the same formulas as the root's, from the page's own view)
+                                property <PaneShape> shape: root.pane-shapes[pi];
+                                property <int> view: self.shape.view;
+                                property <int> cols: self.view == 0 ? max(1, floor((root.center-w + root.gap) / (212px + root.gap))) : 1;
+                                property <length> card-w: (root.center-w - (self.cols - 1) * root.gap) / self.cols;
+                                property <length> row-h: self.view == 0 ? self.card-w + (self.shape.searching ? 168px : 148px) + (self.card-w < 200px ? 27px : 0px) - (3 - self.shape.lines) * 24px + root.gap : self.view == 1 ? (self.shape.searching ? 74px : 62px) : 38px;
+                                property <length> list-w: root.center-w - 24px - 34px - (self.view == 1 ? 44px : 0px) - 56px - 64px - 60px - 14px * 7;
+                                property <length> c-badges: self.view == 1 ? clamp(self.list-w * 0.4, min(256px, self.list-w * 0.6), self.list-w * 0.6) : clamp(self.list-w * 0.42, min(256px, self.list-w * 0.55), self.list-w * 0.55);
+                                property <length> c-title: self.view == 1 ? self.list-w - self.c-badges : (self.list-w - self.c-badges) * 0.62;
+                                property <length> c-artist: self.view == 1 ? 0px : (self.list-w - self.c-badges) * 0.38;
+                                for s[slot] in p.slots: Rectangle {
+                                    x: 28px;
+                                    // the dragged queue row follows the pointer
+                                    y: root.tracks-top + s.r * pg.row-h + (s.r == root.drag-row ? root.drag-dy : 0px);
+                                    opacity: s.r == root.drag-row ? 0.85 : 1;
+                                    width: root.center-w;
+                                    height: pg.view == 0 ? pg.row-h - root.gap : pg.row-h;
+                                    if pg.view == 0: Rectangle {
+                                        for c in pg.cols: Rectangle {
+                                            x: c * (pg.card-w + root.gap);
+                                            width: pg.card-w;
+                                            // a slot without a row (yet) hides its cards instead of dropping them: making ~6 cards
+                                            // anew when it got a row again took a 5-7 ms frame
+                                            TrackCard {
+                                                visible: s.r * pg.cols + c < p.tracks.length && c < p.shown[slot];
+                                                width: parent.width;
+                                                height: parent.height;
+                                                t: p.tracks[s.r * pg.cols + c];
+                                                cover: s.covers[c];
+                                                has-cover: s.has[c];
+                                                idx: s.r * pg.cols + c;
+                                                select(i, ctrl, shift) => { root.select-row(i, ctrl, shift); }
+                                                show-folder: pg.shape.searching;
+                                                play(id) => { root.play-track(id); }
+                                                fullscreen(id) => { root.fullscreen-track(id); }
+                                                menu(id, x, y) => { root.track-menu(id, x, y); }
+                                                open(id) => { return root.card-open(id); }
+                                                middle(x, y) => { root.auto-start(0, x, y); }
+                                            }
+                                        }
+                                    }
+                                    if pg.view != 0: TrackRow {
+                                        visible: s.r < p.tracks.length;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        t: p.tracks[s.r];
+                                        cover: s.covers[0];
+                                        has-cover: s.has[0];
+                                        compact: pg.view == 2;
+                                        show-folder: pg.shape.searching && pg.view == 1;
+                                        c-title: pg.c-title;
+                                        c-artist: pg.c-artist;
+                                        c-badges: pg.c-badges;
+                                        idx: s.r;
+                                        queue-row: pg.shape.queue;
+                                        play(id) => { root.play-track(id); }
+                                        menu(id, x, y) => { root.track-menu(id, x, y); }
+                                        select(i, ctrl, shift) => { root.select-row(i, ctrl, shift); }
+                                        remove-row(i) => { root.queue-remove(i); }
+                                        open(id) => { return root.card-open(id); }
+                                        open-artist(id) => { return root.artist-open(id); }
+                                        middle(x, y) => { root.auto-start(0, x, y); }
+                                        grip(i, phase, dy) => {
+                                            if phase == 0 {
+                                                root.drag-row = i;
+                                                root.drag-dy = 0px;
+                                            } else if phase == 1 {
+                                                root.drag-dy = dy;
+                                            } else {
+                                                root.drag-dy = dy;
+                                                let to = root.drag-target;
+                                                root.drag-row = -1;
+                                                root.drag-dy = 0px;
+                                                if to != i {
+                                                    root.queue-move(i, to);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // where the dragged queue row will land
+                            if root.drag-row >= 0 && root.drag-target != root.drag-row: Rectangle {
+                                x: 28px;
+                                y: root.tracks-top + (root.drag-target > root.drag-row ? root.drag-target + 1 : root.drag-target) * root.row-h - 1px;
+                                width: root.center-w;
+                                height: 2px;
+                                border-radius: 1px;
+                                background: Theme.teal;
+                            }
+                            if root.tracks.length == 0 && root.subs.length == 0: Text {
+                                x: 28px;
+                                y: root.hero-h + 10px;
+                                text: root.empty-text;
+                                font-size: 15px;
+                                color: Theme.faint;
+                            }
+                        }
+                            }
+                        // the column heads stay on top once they would scroll away
+                        if root.view != 0 && root.tracks.length > 0 && root.scroll-pos > root.hero-h + root.subs-h + 42px: Rectangle {
+                            height: 30px;
+                            y: 0;
+                            background: Theme.see-through ? #05070bd8 : Theme.bg;
+                            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+                            ListHead {
+                                x: 28px;
+                                y: 2px;
+                                width: root.center-w;
+                                view: root.view;
+                                c-title: root.c-title;
+                                c-artist: root.c-artist;
+                                c-badges: root.c-badges;
+                            }
+                        }
+                        // scrollbar: thin, brighter while scrolling or hovered, draggable
+                        if root.max-scroll > 0: Rectangle {
+                            x: parent.width - 12px;
+                            width: 12px;
+                            height: parent.height;
+                            property <bool> lively: sb-ta.has-hover || sb-ta.pressed || root.scrolling;
+                            Rectangle {
+                                x: sb-ta.has-hover || sb-ta.pressed ? 3px : 5px;
+                                width: sb-ta.has-hover || sb-ta.pressed ? 6px : 4px;
+                                y: (parent.height - self.height) * min(root.scroll-pos, root.max-scroll) / root.max-scroll;
+                                height: max(40px, parent.height * parent.height / root.content-h);
+                                border-radius: self.width / 2;
+                                background: parent.lively ? #ffffff40 : #ffffff14;
+                                animate background, width, x { duration: Motion.normal; easing: Motion.out; }
+                            }
+                            sb-ta := TouchArea {
+                                property <length> grab;
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.down {
+                                        self.grab = self.mouse-y;
+                                    }
+                                }
+                                moved => {
+                                    if self.pressed {
+                                        root.scroll-instant = false;
+                                        root.scroll-target = clamp(self.mouse-y / parent.height * root.content-h - parent.height / 2, 0px, root.max-scroll);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !root.has-library: Rectangle {
+                    background: Theme.bg;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 14px;
+                        HorizontalLayout { alignment: center; Ico { source: Icons.folder-plus; size: 56px; colorize: Theme.teal; } }
+                        Text { text: "Add your music folder"; font-family: Theme.head; font-size: 34px; font-weight: 700; color: Theme.text; horizontal-alignment: center; }
+                        Text { text: "TVIMP reads every track in it, measures quality, loudness and tempo, and remembers it all."; font-size: 15px; color: Theme.dim; horizontal-alignment: center; }
+                        HorizontalLayout { alignment: center; padding-top: 10px; Btn { text: "Choose folder"; icon: Icons.folder-open; primary: true; clicked => { root.add-root(); } } }
+                    }
+                }
+            }
+
+            // ================= right panel (hidden in narrow windows; the player bar still shows the track)
+            Rectangle {
+                width: root.right-w;
+                visible: root.right-w > 0 && !Bench.has(32);
+                clip: true;
+                background: Theme.see-through ? #070a0fa8 : Theme.panel;
+                Rectangle { x: 0; width: 1px; background: Theme.line; }
+                // only built when shown: a hidden panel would still ask for its minimum height
+                if root.right-w > 0: VerticalLayout {
+                    VerticalLayout {
+                        vertical-stretch: 0;
+                        padding: 22px;
+                        // the heading sits on the top bar's centre line
+                        padding-top: 31px;
+                        padding-bottom: 18px;
+                        spacing: 0;
+                        alignment: start;
+                        Text { text: "NOW PLAYING"; font-family: Theme.head; font-size: 12px; font-weight: 600; letter-spacing: 1.6px; color: Theme.text; }
+                        Rectangle { height: 18px; }
+                        // nothing playing: a small quiet tile instead of a big empty square
+                        big := Rectangle {
+                            visible: !Bench.has(32768);
+                            width: root.cover-size;
+                            height: root.has-track ? root.cover-size : 120px;
+                            border-radius: 20px;
+                            drop-shadow-blur: root.has-track ? 36px : 0px;
+                            drop-shadow-offset-y: 22px;
+                            drop-shadow-color: root.has-track ? #00000066 : #00000000;
+                            background: root.has-track ? transparent : #ffffff05;
+                            if root.has-track: Cover { image: root.np-cover; has-image: root.np-has-cover; radius: 20px; art: root.np.art; }
+                            if root.has-track && root.np-old-op > 0.01: Cover { opacity: root.np-old-op; image: root.np-old-cover; has-image: root.np-old-has-cover; radius: 20px; art: root.np-old.art; }
+                            if !root.has-track: Ico { source: Icons.disc-3; size: 44px; colorize: Theme.faint; }
+                            Rectangle { border-radius: 20px; border-width: 1px; border-color: Theme.line2; }
+                            if root.has-track && big-ta.has-hover: Rectangle {
+                                x: parent.width - 46px;
+                                y: 10px;
+                                width: 36px;
+                                height: 36px;
+                                border-radius: 10px;
+                                background: #000000aa;
+                                Ico { source: Icons.maximize-2; size: 17px; colorize: #ffffff; }
+                            }
+                            big-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-fullscreen(); } }
+                        }
+                        Rectangle { height: 22px; }
+                        // "Nothing playing" is its own text: a Text whose content switched from it to a CJK title stayed blank
+                        Text {
+                            visible: !root.has-track;
+                            height: root.has-track ? 0px : 31px;
+                            text: "Nothing playing";
+                            font-family: Theme.head;
+                            font-size: 22px;
+                            font-weight: 700;
+                            color: Theme.text;
+                        }
+                        Text {
+                            visible: !root.has-track;
+                            height: root.has-track ? 0px : 22px;
+                            text: "Double-click a track, or press Play all.";
+                            font-size: 13px;
+                            color: Theme.dim;
+                        }
+                        // one line; a title that does not fit runs on its own (never two lines)
+                        Rectangle {
+                            visible: root.has-track;
+                            height: root.has-track ? 31px : 0px;
+                            Marquee {
+                                opacity: 1 - root.np-old-op;
+                                text: root.np.title;
+                                font-family: Theme.head;
+                                font-size: 22px;
+                                font-weight: 700;
+                                active: true;
+                                delay-ms: 0;
+                                use-elide: false;
+                            }
+                            if root.np-old-op > 0.01: Marquee {
+                                opacity: root.np-old-op;
+                                text: root.np-old.title;
+                                font-family: Theme.head;
+                                font-size: 22px;
+                                font-weight: 700;
+                                active: false;
+                                use-elide: false;
+                            }
+                        }
+                        Rectangle {
+                            visible: Fmt.who(root.np.artist, root.np.genre) != "";
+                            height: Fmt.who(root.np.artist, root.np.genre) != "" ? 20px : 0px;
+                            Marquee { opacity: 1 - root.np-old-op; text: Fmt.who(root.np.artist, root.np.genre); font-size: 14px; tcolor: Theme.dim; active: true; delay-ms: 0; }
+                            if root.np-old-op > 0.01: Marquee { opacity: root.np-old-op; text: Fmt.who(root.np-old.artist, root.np-old.genre); font-size: 14px; tcolor: Theme.dim; active: false; }
+                        }
+                        Rectangle { height: 12px; }
+                        Rectangle {
+                            visible: root.has-track;
+                            height: root.has-track ? np-badges.content-h + 12px : 0px;
+                            np-badges := WrapBadges { y: 0; height: self.content-h; opacity: 1 - root.np-old-op; t: root.np; }
+                            if root.np-old-op > 0.01: WrapBadges { y: 0; height: self.content-h; opacity: root.np-old-op; t: root.np-old; }
+                        }
+                        // where the sound goes: the mode on the first line, the stream format under it; click opens the
+                        // output picker
+                        if root.has-track: Rectangle {
+                            height: 56px;
+                            border-radius: 12px;
+                            background: root.fidelity == 1 ? (st-ta.has-hover ? #2fe6c017 : #2fe6c00d) : (st-ta.has-hover ? #ffffff0d : #ffffff08);
+                            border-width: 1px;
+                            border-color: root.fidelity == 1 ? #2fe6c026 : Theme.line;
+                            animate background { duration: Motion.fast; }
+                            st-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-output(); } }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.fidelity == 1 ? Theme.teal : root.fidelity == 0 ? Theme.faint : Theme.warn; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Marquee { text: root.output-text; font-size: 13px; font-weight: 600; tcolor: root.fidelity == 1 ? #9fe9d6 : Theme.text; active: st-ta.has-hover; fades: false; }
+                                    Marquee { text: root.output-detail; font-size: 12px; tcolor: Theme.faint; active: st-ta.has-hover; fades: false; visible: root.output-detail != ""; height: root.output-detail != "" ? 16px : 0px; }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line; }
+                    HorizontalLayout {
+                        padding-left: 22px;
+                        padding-right: 22px;
+                        padding-top: 12px;
+                        padding-bottom: 8px;
+                        spacing: 18px;
+                        // tabs: up next / lyrics (only when the track has some)
+                        Text {
+                            text: "UP NEXT";
+                            font-family: Theme.head;
+                            font-size: 12px;
+                            font-weight: 600;
+                            letter-spacing: 1.9px;
+                            color: root.right-tab == 0 || !root.has-lyrics ? Theme.text : (tab0.has-hover ? Theme.dim : Theme.faint);
+                            tab0 := TouchArea { mouse-cursor: pointer; clicked => { root.right-tab = 0; } }
+                        }
+                        Text {
+                            visible: root.has-lyrics;
+                            width: root.has-lyrics ? self.preferred-width : 0px;
+                            text: "LYRICS";
+                            font-family: Theme.head;
+                            font-size: 12px;
+                            font-weight: 600;
+                            letter-spacing: 1.9px;
+                            color: root.right-tab == 1 ? Theme.text : (tab1.has-hover ? Theme.dim : Theme.faint);
+                            tab1 := TouchArea { mouse-cursor: pointer; clicked => { root.right-tab = 1; } }
+                        }
+                        Rectangle { }
+                        Text { text: root.right-tab == 1 && root.has-lyrics ? (root.lyrics-synced ? "Synced" : "") : root.queue-summary; font-size: 12px; color: Theme.faint; }
+                    }
+                    // both views in one plain box: an `if` straight in a layout lands in the wrong place (Slint 1.16)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 64px;
+                        // smooth scrolling like the library list: the wheel moves a target, the list glides to it
+                        q-wheel := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: (root.right-tab == 0 || !root.has-lyrics) && !Bench.has(16384);
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down && e.button == PointerEventButton.middle {
+                                    root.auto-start(1, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                            property <length> max-y: max(0px, root.queue-count * 52px - self.height);
+                            property <length> shown-y: min(root.q-scroll-pos, self.max-y);
+                            // the rows on screen, two more either way
+                            property <int> qf: max(0, floor(self.shown-y / 52px) - 2);
+                            property <int> ql: min(root.queue-count - 1, floor((self.shown-y + self.height) / 52px) + 2);
+                            changed qf => { root.q-rows-needed(self.qf, self.ql); }
+                            changed ql => { root.q-rows-needed(self.qf, self.ql); }
+                            changed max-y => { root.q-max-y = self.max-y; }
+                            scroll-event(e) => {
+                                root.q-scroll-target = clamp(root.q-scroll-target - e.delta-y * 100 / 60, 0px, self.max-y);
+                                root.wheel-used();
+                                return accept;
+                            }
+                            Rectangle {
+                                clip: true;
+                                for s in root.queue-slots: HorizontalLayout {
+                                    visible: s.r < root.queue-count;
+                                    y: s.r * 52px - q-wheel.shown-y;
+                                    height: 52px;
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    QueueRowItem { q: s.q; clicked(p) => { root.queue-click(p); } middle(x, y) => { root.auto-start(1, x, y); } }
+                                }
+                            }
+                            if q-wheel.max-y > 0: Rectangle {
+                                x: parent.width - 12px;
+                                width: 12px;
+                                property <bool> lively: qsb-ta.has-hover || qsb-ta.pressed;
+                                Rectangle {
+                                    x: parent.lively ? 3px : 6px;
+                                    width: parent.lively ? 6px : 3px;
+                                    y: (parent.height - self.height) * min(root.q-scroll-pos, q-wheel.max-y) / q-wheel.max-y;
+                                    height: max(32px, parent.height * parent.height / max(1px, root.queue-count * 52px));
+                                    border-radius: self.width / 2;
+                                    background: parent.lively ? #ffffff40 : q-wheel.has-hover ? #ffffff26 : #ffffff12;
+                                    animate background, width, x { duration: Motion.normal; easing: Motion.out; }
+                                }
+                                qsb-ta := TouchArea {
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                            root.q-scroll-target = clamp(self.mouse-y / parent.height * root.queue-count * 52px - parent.height / 2, 0px, q-wheel.max-y);
+                                        }
+                                    }
+                                    moved => {
+                                        if self.pressed {
+                                            root.q-scroll-target = clamp(self.mouse-y / parent.height * root.queue-count * 52px - parent.height / 2, 0px, q-wheel.max-y);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (root.right-tab == 0 || !root.has-lyrics) && root.queue-count == 0: Text {
+                            x: 22px;
+                            y: 8px;
+                            text: root.has-track ? "Nothing after this track." : "The queue is empty.";
+                            font-size: 13px;
+                            color: Theme.faint;
+                        }
+                        if root.right-tab == 1 && root.has-lyrics: LyricsView {
+                            width: parent.width;
+                            height: parent.height;
+                            lines: root.lyrics;
+                            line: root.lyrics-line;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ================= player bar
+        Rectangle {
+            height: 92px;
+            visible: !Bench.has(1024);
+            background: Theme.see-through ? #080b10d8 : #080b10f2;
+            Rectangle { y: 0; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: 22px;
+                padding-right: 22px;
+                spacing: 20px;
+                // now playing
+                HorizontalLayout {
+                    width: root.bar-side-w;
+                    spacing: 13px;
+                    VerticalLayout { alignment: center; Cover { width: 58px; height: 58px; image: root.np-cover; has-image: root.np-has-cover; radius: 10px; art: root.np.art; } }
+                    // the heart sits right after the text (long titles: at the block's end)
+                    np-col := VerticalLayout {
+                        property <length> w: min(root.bar-side-w - 71px - 43px, max(np-t.natural, np-a.natural) + 2px);
+                        alignment: center;
+                        width: self.w;
+                        np-t := Marquee { width: np-col.w; text: root.has-track ? root.np.title : ""; font-weight: 600; active: root.has-track; delay-ms: 0; link: root.has-track; link-clicked => { root.np-album(); } }
+                        np-a := Marquee { width: np-col.w; text: Fmt.who(root.np.artist, root.np.genre); font-size: 13px; tcolor: Theme.dim; active: true; delay-ms: 0; visible: Fmt.who(root.np.artist, root.np.genre) != ""; height: Fmt.who(root.np.artist, root.np.genre) != "" ? 18px : 0px; link: root.has-track && root.np.artist != ""; link-clicked => { root.np-artist(); } }
+                    }
+                    // Liked songs: the heart fills when the playing track is in it
+                    VerticalLayout {
+                        alignment: center;
+                        width: 30px;
+                        IconBtn {
+                            size: 30px;
+                            icon-size: 17px;
+                            boxed: false;
+                            visible: root.has-track;
+                            icon: root.np-loved ? Icons.heart-fill : Icons.heart;
+                            on: root.np-loved;
+                            tip: root.np-loved ? "Remove from Liked songs (L)" : "Add to Liked songs (L)";
+                            clicked => { root.toggle-love(); }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                // transport
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 6px;
+                    // every button sits on the row's centre line (a layout would put the smaller ones at the top)
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        height: 50px;
+                        VerticalLayout { alignment: center; RoundBtn { d: 36px; icon: Icons.shuffle; on: root.shuffle; tip: "Shuffle (S)"; clicked => { root.toggle-shuffle(); } } }
+                        VerticalLayout { alignment: center; RoundBtn { d: 40px; icon: Icons.skip-back; tip: "Previous (Ctrl Left)"; clicked => { root.prev(); } } }
+                        VerticalLayout { alignment: center; PlayBtn { d: 50px; playing: root.playing; clicked => { root.toggle-play(); } } }
+                        VerticalLayout { alignment: center; RoundBtn { d: 40px; icon: Icons.skip-forward; tip: "Next (Ctrl Right)"; clicked => { root.next(); } } }
+                        VerticalLayout { alignment: center; RoundBtn { d: 36px; icon: root.repeat == 2 ? Icons.repeat-1 : Icons.repeat; on: root.repeat != 0; tip: "Repeat (R)"; clicked => { root.cycle-repeat(); } } }
+                    }
+                    // the seek row: up to 640 px wide, centred (spacers take the rest; `alignment: center` would shrink the
+                    // slider to its minimum width)
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle { horizontal-stretch: 1; }
+                        // while scrubbing, the time follows the pointer; the jump happens on release
+                        Text { width: 48px; text: seek.dragging ? root.seek-label(seek.drag-value) : root.elapsed; font-size: 12px; color: seek.dragging ? Theme.text : Theme.faint; horizontal-alignment: right; vertical-alignment: center; }
+                        seek := Slider { horizontal-stretch: 1000; max-width: 640px; value: root.position + (root.xf-pos - root.position) * root.xf-mix; enabled: root.has-track; zone-a: root.xf-a; zone-b: root.xf-b; zone-mix: root.xf-mix; committed(v) => { root.seek(v); } }
+                        Text { width: 48px; text: root.total; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+                // tools
+                // tools: the volume slider stretches between 64 and 120 px, so the column always fits
+                HorizontalLayout {
+                    width: root.bar-side-w;
+                    // narrow windows: tighter, and the output chip shows only its dot
+                    spacing: root.bar-side-w < 420px ? 2px : 6px;
+                    Rectangle { horizontal-stretch: 0.001; }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 30px;
+                            width: root.bar-side-w >= 420px ? chip1.preferred-width + 30px : 28px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: root.fidelity == 1 ? #2fe6c026 : Theme.line;
+                            Rectangle { x: 11px; width: 6px; height: 6px; border-radius: 3px; background: root.fidelity == 1 ? Theme.teal : root.fidelity == 0 ? Theme.faint : Theme.warn; }
+                            chip1 := Text { visible: root.bar-side-w >= 420px; x: 23px; text: root.chip-text; font-size: 12px; font-weight: 600; color: root.fidelity == 1 ? #9fe9d6 : Theme.dim; }
+                            background: root.fidelity == 1 ? (chip-ta.has-hover ? #2fe6c01a : #2fe6c00d) : (chip-ta.has-hover ? #ffffff12 : #ffffff08);
+                            chip-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-output(); } }
+                        }
+                    }
+                    // sleep timer: the icon turns teal and says how long is left
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 36px;
+                            height: 36px;
+                            CtrlBtn { icon: Icons.clock; on: root.sleep-label != ""; tip: "Sleep timer"; clicked => { root.sleep-menu(root.width - 430px, root.height - 92px - 300px); } }
+                            // the time left hangs under the icon and takes no room in the row
+                            if root.sleep-label != "": Text {
+                                y: parent.height + 1px;
+                                x: (parent.width - self.width) / 2;
+                                text: root.sleep-label;
+                                font-size: 10px;
+                                font-weight: 600;
+                                color: Theme.teal;
+                            }
+                        }
+                    }
+                    // loudness normalization: teal while it levels the tracks; its box opens above
+                    VerticalLayout {
+                        alignment: center;
+                        QualityBtn {
+                            label: "LUFS";
+                            on: (root.normalize && !root.bit-perfect) || root.norm-open;
+                            tip: root.bit-perfect ? "Loudness normalization (off in bit-perfect mode)" : root.normalize ? "Loudness normalization: " + root.norm-text : "Loudness normalization: off";
+                            clicked => {
+                                root.qf-open = false;
+                                root.rack-open = false;
+                                root.norm-open = !root.norm-open;
+                            }
+                        }
+                    }
+                    // quality filter: teal while it hides something; its box opens above
+                    VerticalLayout {
+                        alignment: center;
+                        QualityBtn {
+                            on: root.qf-active || root.qf-open;
+                            tip: root.qf-active ? "Quality filter: " + root.qf-summary : "Quality filter";
+                            clicked => {
+                                root.norm-open = false;
+                                root.rack-open = false;
+                                root.qf-open = !root.qf-open;
+                                if root.qf-open {
+                                    root.qf-refresh();
+                                }
+                            }
+                        }
+                    }
+                    // the sound controls in a small box (the full rack is one click further, and on E)
+                    VerticalLayout {
+                        alignment: center;
+                        CtrlBtn {
+                            icon: Icons.sliders-horizontal;
+                            on: root.rack-open;
+                            tip: "Sound: quick controls (the full rack: E)";
+                            clicked => {
+                                root.qf-open = false;
+                                root.norm-open = false;
+                                root.rack-open = !root.rack-open;
+                            }
+                        }
+                    }
+                    VerticalLayout { alignment: center; CtrlBtn { icon: Icons.minimize-2; tip: "Mini player (Ctrl M)"; clicked => { root.open-mini(); } } }
+                    VerticalLayout { alignment: center; CtrlBtn { icon: Icons.maximize-2; tip: "Full-screen player (F)"; clicked => { root.open-fullscreen(); } } }
+                    VerticalLayout { alignment: center; CtrlBtn { icon: root.muted || root.volume == 0 ? Icons.volume-x : root.volume < 0.5 ? Icons.volume-1 : Icons.volume-2; tip: "Mute (M)"; clicked => { root.toggle-mute(); } } }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 64px;
+                        max-width: 120px;
+                        Slider { wheel-step: 0.05; height: 34px; value: root.muted ? 0 : root.volume; moved(v) => { root.set-volume(v); } committed(v) => { root.set-volume(v); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // middle-click auto-scroll (like a browser on Windows): the list scrolls toward the pointer, faster the further
+    // it is from where the middle button went down; any click, the wheel or Escape stops it
+    out property <int> auto-list: -1;
+    changed auto-list => { root.scroll-kick(); }
+    property <length> auto-x0;
+    out property <length> auto-y0;
+    out property <length> auto-my;
+    public function auto-start(list: int, x: length, y: length) {
+        if root.auto-list >= 0 {
+            root.auto-list = -1;
+            return;
+        }
+        root.auto-x0 = x;
+        root.auto-y0 = y;
+        root.auto-my = y;
+        root.auto-list = list;
+    }
+    // the autoscroll itself is stepped every frame by src/scroll.rs (by the real time between frames)
+    if root.auto-list >= 0: TouchArea {
+        mouse-cursor: root.auto-my - root.auto-y0 > 16px ? MouseCursor.s-resize : root.auto-my - root.auto-y0 < -16px ? MouseCursor.n-resize : MouseCursor.ns-resize;
+        changed mouse-y => { root.auto-my = self.mouse-y; }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.auto-list = -1;
+            }
+        }
+        scroll-event(e) => {
+            root.auto-list = -1;
+            return accept;
+        }
+    }
+    if root.auto-list >= 0: Rectangle {
+        x: root.auto-x0 - 14px;
+        y: root.auto-y0 - 14px;
+        width: 28px;
+        height: 28px;
+        border-radius: 14px;
+        background: #10141ee8;
+        border-width: 1px;
+        border-color: Theme.line2;
+        Ico { y: 1px; height: 12px; source: Icons.chevron-up; size: 12px; colorize: Theme.dim; }
+        Ico { y: parent.height - 13px; height: 12px; source: Icons.chevron-down; size: 12px; colorize: Theme.dim; }
+        Rectangle { width: 4px; height: 4px; border-radius: 2px; background: Theme.text; }
+    }
+
+    // the compact rack, above its button: each knob of the full rack as a slider (double-click the name resets it)
+    if root.rack-open && !root.fs-open: TouchArea {
+        clicked => { root.rack-open = false; }
+    }
+    if root.rack-open && !root.fs-open: Rectangle {
+        x: root.width - self.width - 22px;
+        y: root.height - 92px - self.height - 10px;
+        width: 360px;
+        height: rk-col.preferred-height;
+        border-radius: 18px;
+        border-width: 1px;
+        border-color: Theme.line2;
+        background: #10141e;
+        drop-shadow-blur: 30px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000088;
+        TouchArea { }
+        rk-col := VerticalLayout {
+            padding: 18px;
+            padding-bottom: 14px;
+            spacing: 4px;
+            HorizontalLayout {
+                padding-bottom: 6px;
+                Text { text: "Sound"; font-family: Theme.head; font-size: 16px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                Rectangle { }
+                Text {
+                    text: "Full rack";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: rk-full.has-hover ? Theme.text : Theme.teal;
+                    vertical-alignment: center;
+                    rk-full := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.rack-open = false;
+                            root.open-fullscreen();
+                        }
+                    }
+                }
+            }
+            for k[i] in Deck.knobs: HorizontalLayout {
+                height: 30px;
+                spacing: 10px;
+                opacity: k.idle ? 0.55 : 1;
+                // the name (its colour dot); double-click: back to the default
+                Rectangle {
+                    width: 92px;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: k.color; } }
+                        Text { text: k.name; font-size: 12px; font-weight: 600; color: k.changed ? Theme.text : Theme.dim; vertical-alignment: center; overflow: elide; }
+                    }
+                    TouchArea { double-clicked => { Deck.knob-reset(i); } }
+                }
+                Slider {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    value: k.n;
+                    wheel-step: 0.02;
+                    active-fill: k.color;
+                    moved(v) => { Deck.knob-drag(i, v); }
+                    committed(v) => { Deck.knob-drag(i, v); }
+                }
+                Text { width: 62px; text: k.value; font-size: 12px; color: k.hot ? Theme.warn : Theme.dim; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            }
+            Text { text: "Double-click a name to reset it."; font-size: 11px; color: Theme.faint; }
+        }
+    }
+
+    // the loudness box, above its button in the player bar
+    if root.norm-open && !root.fs-open: TouchArea {
+        clicked => { root.norm-open = false; }
+    }
+    if root.norm-open && !root.fs-open: Rectangle {
+        x: root.width - self.width - 22px;
+        y: root.height - 92px - self.height - 10px;
+        width: 318px;
+        height: nb-col.preferred-height;
+        border-radius: 18px;
+        border-width: 1px;
+        border-color: Theme.line2;
+        background: #10141e;
+        drop-shadow-blur: 30px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000088;
+        TouchArea { }
+        nb-col := VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: "Loudness"; font-family: Theme.head; font-size: 16px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                Rectangle { }
+                Switch { on: root.normalize; toggled(v) => { root.out-normalize(v); } }
+            }
+            Text {
+                text: root.bit-perfect ? "Bit-perfect mode sends the files untouched, so nothing is levelled there. Normal mode levels every track to the same loudness." : "Every track plays at the same loudness (measured EBU R128), so you never reach for the volume between songs.";
+                font-size: 12px;
+                color: Theme.dim;
+                wrap: word-wrap;
+            }
+            QfHead { text: "TARGET"; }
+            HorizontalLayout {
+                spacing: 6px;
+                for o in [{ label: "Quiet \u{2212}18", lufs: -18.0 }, { label: "\u{2212}14", lufs: -14.0 }, { label: "\u{2212}11", lufs: -11.0 }, { label: "Loud \u{2212}8", lufs: -8.0 }]: QfPill {
+                    horizontal-stretch: 1;
+                    text: o.label;
+                    on: root.normalize && abs(root.norm-target - o.lufs) < 0.1;
+                    clicked => {
+                        if !root.normalize {
+                            root.out-normalize(true);
+                        }
+                        root.out-norm-target(o.lufs);
+                    }
+                }
+            }
+            Text { text: "\u{2212}14 is what Spotify, YouTube and Tidal use."; font-size: 11px; color: Theme.faint; }
+            HorizontalLayout {
+                spacing: 10px;
+                padding-top: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text { text: "Album mode"; font-size: 13px; font-weight: 600; color: Theme.text; }
+                    Text { text: "An album keeps its own quiet and loud songs."; font-size: 11px; color: Theme.faint; wrap: word-wrap; }
+                }
+                VerticalLayout { alignment: center; Switch { on: root.norm-album; toggled(v) => { root.out-norm-album(v); } } }
+            }
+        }
+    }
+
+    // the quality filter's box, above its button in the player bar (a click outside closes it)
+    if root.qf-open && !root.fs-open: TouchArea {
+        clicked => { root.qf-open = false; }
+    }
+    if root.qf-open && !root.fs-open: Rectangle {
+        x: root.width - self.width - 22px;
+        y: root.height - 92px - self.height - 10px;
+        width: 318px;
+        height: qf-col.preferred-height;
+        border-radius: 18px;
+        border-width: 1px;
+        border-color: Theme.line2;
+        background: #10141e;
+        drop-shadow-blur: 30px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000088;
+        // clicks inside stay inside
+        TouchArea { }
+        qf-col := VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: "Quality filter"; font-family: Theme.head; font-size: 16px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                Rectangle { }
+                Switch { on: root.qf-on; toggled => { root.qf-toggle(); } }
+            }
+            Text {
+                text: "Tracks below this are hidden and never play, in every view. Your files stay as they are.";
+                font-size: 12px;
+                color: Theme.dim;
+                wrap: word-wrap;
+            }
+            QfHead { text: "FORMAT"; }
+            // up to eight formats, four in a row
+            Rectangle {
+                height: ceil(root.qf-formats.length / 4) * 34px - 6px;
+                for f[i] in root.qf-formats: QfPill {
+                    x: mod(i, 4) * (self.width + 6px);
+                    y: floor(i / 4) * 34px;
+                    width: (282px - 18px) / 4;
+                    text: f.label;
+                    on: f.on && root.qf-on;
+                    clicked => { root.qf-format(i); }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                QfPill { text: "Lossless only"; on: root.qf-lossless && root.qf-on; clicked => { root.qf-lossless-toggle(); } }
+            }
+            QfHead { text: "BIT DEPTH AT LEAST"; }
+            HorizontalLayout {
+                spacing: 6px;
+                for b[i] in ["Any", "16", "24", "32"]: QfPill {
+                    horizontal-stretch: 1;
+                    text: b;
+                    on: root.qf-on ? root.qf-bits == i : i == 0;
+                    clicked => { root.qf-set-bits(i); }
+                }
+            }
+            QfHead { text: "SAMPLE RATE AT LEAST (kHz)"; }
+            HorizontalLayout {
+                spacing: 5px;
+                for r[i] in ["Any", "44.1", "48", "88.2", "96", "192"]: QfPill {
+                    horizontal-stretch: 1;
+                    text: r;
+                    on: root.qf-on ? root.qf-rate == i : i == 0;
+                    clicked => { root.qf-set-rate(i); }
+                }
+            }
+            HorizontalLayout {
+                padding-top: 4px;
+                Text {
+                    text: !root.qf-active ? "Off: everything shows and plays." : root.qf-hidden > 0 ? root.qf-hidden + " hidden in this view" : "Nothing hidden in this view";
+                    font-size: 12px;
+                    color: root.qf-active ? #9fe9d6 : Theme.faint;
+                    vertical-alignment: center;
+                }
+                Rectangle { }
+                Text {
+                    text: "Reset";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: qf-reset-ta.has-hover ? Theme.text : Theme.dim;
+                    vertical-alignment: center;
+                    qf-reset-ta := TouchArea { mouse-cursor: pointer; clicked => { root.qf-reset(); } }
+                }
+            }
+        }
+    }
+
+    // ---- full-screen player: the mockup's one-screen layout with the naTiVeFS deck, EQ and visualizer
+    // built once and kept (hidden while closed): opening it only shows it, nothing is made then
+    fsr := Rectangle {
+        visible: root.fs-open;
+        background: #05070b;
+        TouchArea { }
+        // the cover as a soft, dark colour wash
+        // two layers: the new cover's wash fades in over the old one
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.fs-backdrop;
+            image-fit: cover;
+            opacity: root.fs-backdrop-show-b ? 0 : 0.9;
+            animate opacity { duration: root.fs-backdrop-ms * 1ms; easing: ease-in-out; }
+        }
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.fs-backdrop-b;
+            image-fit: cover;
+            opacity: root.fs-backdrop-show-b ? 0.9 : 0;
+            animate opacity { duration: root.fs-backdrop-ms * 1ms; easing: ease-in-out; }
+        }
+        if Deck.vis-on: Image {
+            width: parent.width;
+            height: parent.height;
+            source: Deck.vis-frame;
+            image-fit: fill;
+        }
+        // a soft vignette from linear gradients (a window-sized radial gradient shows a hard circle in the software
+        // renderer)
+        Rectangle { background: @linear-gradient(90deg, #05070b80 0%, #05070b00 22%, #05070b00 48%, #05070bb3 100%); }
+        Rectangle { background: @linear-gradient(180deg, #05070b66 0%, #05070b00 25%, #05070b00 70%, #05070bb3 100%); }
+        property <length> right-col: min(820px, (self.width - 120px) * 0.52);
+        property <length> disc: min((self.width - self.right-col - 140px) * 0.78, (self.height - 360px), 560px);
+        // header
+        HorizontalLayout {
+            x: 40px;
+            y: 22px;
+            width: parent.width - 80px;
+            height: 44px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Text { text: "NOW PLAYING"; font-family: Theme.head; font-size: 13px; font-weight: 600; letter-spacing: 2px; color: Theme.teal; }
+            }
+            Rectangle { }
+            // sound for all tracks / only this track
+            Rectangle {
+                width: seg1.preferred-width + 8px;
+                height: 40px;
+                border-radius: 12px;
+                background: #ffffff0d;
+                border-width: 1px;
+                border-color: Theme.line2;
+                seg1 := HorizontalLayout {
+                    x: 4px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    for o[i] in ["Sound for all tracks", "Only this track"]: Rectangle {
+                        width: sg-t.preferred-width + 28px;
+                        border-radius: 9px;
+                        background: (i == 1) == Deck.sound-scope-track ? #ffffff1a : (sg-ta.has-hover ? #ffffff0a : transparent);
+                        animate background { duration: Motion.fast; }
+                        sg-t := Text { text: o; font-size: 13px; font-weight: 600; color: (i == 1) == Deck.sound-scope-track ? Theme.text : Theme.dim; }
+                        sg-ta := TouchArea { mouse-cursor: pointer; clicked => { Deck.set-sound-scope(i == 1); } }
+                    }
+                }
+            }
+            Rectangle {
+                width: seg2.preferred-width + 8px;
+                height: 40px;
+                border-radius: 12px;
+                background: #ffffff0d;
+                border-width: 1px;
+                border-color: Theme.line2;
+                seg2 := HorizontalLayout {
+                    x: 4px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    for o[i] in ["Visualizer", "Disc only"]: Rectangle {
+                        width: sv-t.preferred-width + 28px;
+                        border-radius: 9px;
+                        background: (i == 0) == Deck.vis-on ? #ffffff1a : (sv-ta.has-hover ? #ffffff0a : transparent);
+                        animate background { duration: Motion.fast; }
+                        sv-t := Text { text: o; font-size: 13px; font-weight: 600; color: (i == 0) == Deck.vis-on ? Theme.text : Theme.dim; }
+                        sv-ta := TouchArea { mouse-cursor: pointer; clicked => { if (i == 0) != Deck.vis-on { Deck.toggle-vis(); } } }
+                    }
+                }
+            }
+            IconBtn { icon: Icons.minimize-2; size: 40px; tip: "Close (Esc)"; clicked => { root.close-fullscreen(); } }
+        }
+        // left: the disc, the track, the controls
+        VerticalLayout {
+            x: 60px;
+            y: 84px;
+            width: parent.width - parent.right-col - 140px;
+            height: parent.height - 84px - 40px;
+            alignment: center;
+            spacing: 0px;
+            // the cards: the playing track; while a crossfade runs, the next one rolls in from the right over it
+            fs-stage := Rectangle {
+                height: max(card-a.content-h, card-b.visible ? card-b.content-h : 0px);
+                clip: true;
+                // the discs stay inside the column (a soft edge over the moving background would show as a box)
+                property <length> travel: max(0px, self.width / 2 - fsr.disc * 0.45);
+                card-a := NowCard {
+                    width: parent.width;
+                    height: parent.height;
+                    t: root.xf-going ? root.prev-np : root.np;
+                    cover: root.xf-going ? root.prev-np-cover : root.np-cover;
+                    has-cover: root.xf-going ? root.prev-np-has-cover : root.np-has-cover;
+                    has-track: root.has-track;
+                    still: root.still-cover;
+                    disc: fsr.disc;
+                    pulse: root.disc-pulse && !root.xf-going ? Deck.disc-scale : 1;
+                    angle: Deck.disc-angle;
+                    dx: -root.swap * parent.travel;
+                    s: 1 - 0.2 * root.swap;
+                    disc-op: 1 - root.ss((root.swap - 0.3) / 0.7);
+                    text-op: 1 - root.ss((root.swap - 0.22) / 0.28);
+                    text-dx: -root.ss((root.swap - 0.22) / 0.56) * 60px;
+                }
+                card-b := NowCard {
+                    visible: root.swap > 0.001;
+                    width: parent.width;
+                    height: parent.height;
+                    t: root.np;
+                    cover: root.np-cover;
+                    has-cover: root.np-has-cover;
+                    still: root.still-cover;
+                    disc: fsr.disc;
+                    pulse: root.disc-pulse && !root.xf-going ? Deck.disc-scale : 1;
+                    angle: Deck.disc-angle;
+                    dx: (1 - root.swap) * parent.travel;
+                    s: 0.86 + 0.14 * root.swap;
+                    // solid early, so it really rolls over the old one (two see-through discs looked doubled)
+                    disc-op: root.ss(root.swap / 0.18);
+                    text-op: root.ss((root.swap - 0.5) / 0.28);
+                    text-dx: (1 - root.ss((root.swap - 0.22) / 0.56)) * 60px;
+                }
+            }
+            Rectangle { height: 26px; }
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle { horizontal-stretch: 1; }
+                Text { width: 52px; text: fs-seek.dragging ? root.seek-label(fs-seek.drag-value) : root.elapsed; font-size: 13px; color: fs-seek.dragging ? Theme.text : Theme.dim; horizontal-alignment: right; vertical-alignment: center; }
+                fs-seek := Slider {
+                    horizontal-stretch: 1000;
+                    max-width: 620px;
+                    value: root.position + (root.xf-pos - root.position) * root.xf-mix;
+                    enabled: root.has-track;
+                    zone-a: root.xf-a;
+                    zone-b: root.xf-b;
+                    zone-mix: root.xf-mix;
+                    label-a: root.xf-title-a;
+                    label-b: root.xf-title-b;
+                    label-zone: root.xf-label;
+                    committed(v) => { root.seek(v); }
+                }
+                Text { width: 52px; text: root.total; font-size: 13px; color: Theme.dim; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { height: 14px; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 22px;
+                VerticalLayout { alignment: center; RoundBtn { d: 42px; icon: Icons.shuffle; on: root.shuffle; tip: "Shuffle (S)"; clicked => { root.toggle-shuffle(); } } }
+                VerticalLayout { alignment: center; RoundBtn { d: 48px; icon-size: 18px; icon: Icons.skip-back; tip: "Previous"; clicked => { root.prev(); } } }
+                VerticalLayout { alignment: center; PlayBtn { d: 64px; playing: root.playing; clicked => { root.toggle-play(); } } }
+                VerticalLayout { alignment: center; RoundBtn { d: 48px; icon-size: 18px; icon: Icons.skip-forward; tip: "Next"; clicked => { root.next(); } } }
+                VerticalLayout { alignment: center; RoundBtn { d: 42px; icon: root.repeat == 2 ? Icons.repeat-1 : Icons.repeat; on: root.repeat != 0; tip: "Repeat (R)"; clicked => { root.cycle-repeat(); } } }
+            }
+            Rectangle { height: 14px; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                IconBtn { icon: root.muted ? Icons.volume-x : Icons.volume-2; size: 38px; on: root.muted; clicked => { root.toggle-mute(); } }
+                // the same main volume as in the player bar
+                VerticalLayout {
+                    alignment: center;
+                    width: 130px;
+                    Slider { wheel-step: 0.05; height: 34px; value: root.muted ? 0 : root.volume; moved(v) => { root.set-volume(v); } committed(v) => { root.set-volume(v); } }
+                }
+                Rectangle { width: 6px; }
+                IconBtn { icon: Icons.refresh-cw; size: 38px; clicked => { root.seek(0); } }
+                IconBtn { icon: Icons.square; size: 38px; clicked => { root.stop(); } }
+                IconBtn { icon: Icons.sparkles; size: 38px; on: Deck.vis-on; clicked => { Deck.toggle-vis(); } }
+                IconBtn { icon: Icons.external-link; size: 38px; clicked => { root.reveal-current(); } }
+            }
+        }
+        // right: sound deck, EQ, output (scrolls with the wheel)
+        fs-wheel := TouchArea {
+            x: parent.width - parent.right-col - 40px;
+            y: 84px;
+            width: parent.right-col;
+            height: parent.height - 84px;
+            scroll-event(e) => {
+                root.fs-scroll-target = clamp(root.fs-scroll-target - e.delta-y * 100 / 60, 0px, max(0px, fs-col.preferred-height - self.height));
+                root.wheel-used();
+                return accept;
+            }
+            Rectangle {
+                clip: true;
+                Rectangle {
+                y: -min(root.fs-scroll-pos, max(0px, fs-col.preferred-height - parent.height));
+                height: fs-col.preferred-height;
+                fs-col := VerticalLayout {
+                    width: parent.width;
+                    spacing: 18px;
+                    padding-bottom: 24px;
+                    SoundRack { }
+                    EqCard { }
+                    // output
+                    Rectangle {
+                        height: out-col.preferred-height;
+                        border-radius: 24px;
+                        background: #10131bb8;
+                        border-width: 1px;
+                        border-color: #ffffff24;
+                        out-col := VerticalLayout {
+                            padding: 20px;
+                            spacing: 8px;
+                            Text { text: "OUTPUT"; font-family: Theme.head; font-size: 13px; font-weight: 700; letter-spacing: 1.6px; color: #9aa6bd; }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                ModeRow {
+                                    horizontal-stretch: 1;
+                                    title: "Bit-perfect";
+                                    text: "The file's own samples, untouched. Exclusive device access, volume on the device itself. Effects, EQ and normalization are off.";
+                                    on: root.bit-perfect;
+                                    clicked => { root.set-bit-perfect(true); }
+                                }
+                                ModeRow {
+                                    horizontal-stretch: 1;
+                                    title: "Normal";
+                                    text: "Like Spotify: shared with other apps, software volume, normalization, EQ and effects.";
+                                    on: !root.bit-perfect;
+                                    clicked => { root.set-bit-perfect(false); }
+                                }
+                            }
+                            for d[i] in root.devices: DeviceRow { d: d; clicked => { root.pick-device(i); } }
+                            Rectangle { height: 1px; background: Theme.line; }
+                            OptionRow {
+                                title: "Normalize loudness";
+                                text: root.bit-perfect ? "Normal mode only: it changes the samples." : "Tracks louder than the target below play quieter, so nothing jumps out. Quieter ones stay as they are.";
+                                on: root.normalize;
+                                enabled: !root.bit-perfect;
+                                toggled(v) => { root.out-normalize(v); }
+                            }
+                            // the target: Spotify's level, or louder
+                            HorizontalLayout {
+                                visible: root.normalize && !root.bit-perfect;
+                                height: self.visible ? 50px : 0px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                padding-bottom: 14px;
+                                spacing: 6px;
+                                for o in [{ label: "Spotify  \u{2212}14", lufs: -14.0 }, { label: "Louder  \u{2212}11", lufs: -11.0 }, { label: "Loudest  \u{2212}8", lufs: -8.0 }]: Rectangle {
+                                    property <bool> on: abs(root.norm-target - o.lufs) < 0.1;
+                                    horizontal-stretch: 1;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: self.on ? #2fe6c066 : Theme.line2;
+                                    background: self.on ? #2fe6c01a : (nt-ta.has-hover ? #ffffff0d : #ffffff05);
+                                    animate background, border-color { duration: Motion.fast; }
+                                    Text { text: o.label; font-size: 12px; font-weight: 600; color: parent.on ? #9fe9d6 : Theme.dim; horizontal-alignment: center; vertical-alignment: center; }
+                                    nt-ta := TouchArea { mouse-cursor: pointer; clicked => { root.out-norm-target(o.lufs); } }
+                                }
+                            }
+                            OptionRow {
+                                title: "Album mode";
+                                text: "The whole album is turned down as one, so its quiet and loud tracks keep their difference.";
+                                on: root.norm-album;
+                                enabled: !root.bit-perfect && root.normalize;
+                                toggled(v) => { root.out-norm-album(v); }
+                            }
+                            OptionRow {
+                                title: "Disc pulses with the bass";
+                                text: "The full-screen record swells on kicks and drops. Off: it only turns.";
+                                on: root.disc-pulse;
+                                toggled(v) => { root.out-disc-pulse(v); }
+                            }
+                            OptionRow {
+                                title: "Gapless";
+                                text: "One track flows into the next without a gap (live albums, mixes).";
+                                on: root.gapless;
+                                toggled(v) => { root.out-gapless(v); }
+                            }
+                            OptionRow {
+                                title: "Crossfade " + (root.crossfade-secs > 0 ? round(root.crossfade-secs) + " s" : "off");
+                                text: root.bit-perfect ? "Normal mode only: blending two tracks changes the samples." : "Blends the end of a track into the next. Albums stay gapless.";
+                                on: root.crossfade-secs > 0;
+                                enabled: !root.bit-perfect;
+                                toggled(v) => { root.out-crossfade(v ? 6 : 0); }
+                            }
+                            if root.crossfade-secs > 0 && !root.bit-perfect: HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 10px;
+                                Text { text: "1 s"; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                                // centred on the labels' line (a bare 22 px slider sits at the top of the row)
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Slider { value: (root.crossfade-secs - 1) / 11; moved(v) => { root.out-crossfade(1 + round(v * 11)); } committed(v) => { root.out-crossfade(1 + round(v * 11)); } }
+                                }
+                                Text { text: "12 s"; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                            }
+                            OptionRow {
+                                title: "Release the device on pause";
+                                text: root.bit-perfect ? "Exclusive mode mutes other apps; pausing gives the device back to them." : "Bit-perfect mode only.";
+                                on: root.release-on-pause;
+                                enabled: root.bit-perfect;
+                                toggled(v) => { root.out-release(v); }
+                            }
+                            Text { text: root.output-text; font-size: 12px; color: root.fidelity == 1 ? #9fe9d6 : Theme.faint; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+            }
+        }
+        // the column scrolls under soft fades at both edges
+        Rectangle {
+            x: parent.width - parent.right-col - 40px;
+            y: 84px;
+            width: parent.right-col;
+            height: 22px;
+            background: @linear-gradient(180deg, #05070bd0 0%, #05070b00 100%);
+            visible: root.fs-scroll-pos > 1px;
+        }
+        Rectangle {
+            x: parent.width - parent.right-col - 40px;
+            y: parent.height - 48px;
+            width: parent.right-col;
+            height: 48px;
+            background: @linear-gradient(180deg, #05070b00 0%, #05070bf0 100%);
+        }
+        EqShapeMenu { width: parent.width; height: parent.height; }
+    }
+
+    // ---- output picker (from the chip in the player bar)
+    if root.output-open: TouchArea {
+        clicked => { root.output-open = false; }
+    }
+    if root.output-open: Rectangle {
+        property <float> appear: 0;
+        init => { self.appear = 1; }
+        animate appear { duration: 140ms; easing: Motion.out; }
+        opacity: self.appear;
+        x: root.width - self.width - 22px;
+        y: root.height - 92px - self.height - 10px;
+        width: 400px;
+        height: op-col.preferred-height;
+        border-radius: 20px;
+        background: #121722;
+        border-width: 1px;
+        border-color: Theme.line2;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 14px;
+        drop-shadow-color: #000000b0;
+        TouchArea { }
+        op-col := VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            Text { text: "OUTPUT"; font-family: Theme.head; font-size: 12px; font-weight: 600; letter-spacing: 1.6px; color: Theme.dim; }
+            ModeRow {
+                title: "Bit-perfect";
+                text: "The file's own samples, untouched. Exclusive device access, volume on the device itself. Effects, EQ and normalization are off.";
+                on: root.bit-perfect;
+                clicked => { root.set-bit-perfect(true); }
+            }
+            ModeRow {
+                title: "Normal";
+                text: "Like Spotify: shared with other apps, software volume, normalization, EQ and effects.";
+                on: !root.bit-perfect;
+                clicked => { root.set-bit-perfect(false); }
+            }
+            Rectangle { height: 6px; }
+            Text { text: "DEVICE"; font-family: Theme.head; font-size: 12px; font-weight: 600; letter-spacing: 1.6px; color: Theme.dim; }
+            for d[i] in root.devices: DeviceRow { d: d; clicked => { root.pick-device(i); } }
+            Rectangle { height: 2px; }
+            Text { text: root.output-text; font-size: 12px; color: root.fidelity == 1 ? #9fe9d6 : Theme.faint; wrap: word-wrap; }
+        }
+    }
+
+    // ---- settings and shortcuts
+    if root.settings-open: Rectangle {
+        background: Theme.bg;
+        TouchArea { }
+        // pages
+        VerticalLayout {
+            x: 0;
+            width: 260px;
+            padding: 28px;
+            padding-top: 30px;
+            spacing: 4px;
+            Text { text: "SETTINGS"; font-family: Theme.head; font-size: 12px; font-weight: 600; letter-spacing: 2px; color: Theme.teal; }
+            Rectangle { height: 14px; }
+            for p[i] in [{ t: "Playback", ic: Icons.headphones }, { t: "Library", ic: Icons.library }, { t: "System", ic: Icons.settings }, { t: "Shortcuts", ic: Icons.keyboard }, { t: "About", ic: Icons.info }]: Rectangle {
+                height: 40px;
+                border-radius: 10px;
+                background: root.settings-page == i ? #ffffff10 : (pg-ta.has-hover ? #ffffff08 : transparent);
+                animate background { duration: Motion.fast; }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    spacing: 12px;
+                    VerticalLayout { alignment: center; Ico { source: p.ic; size: 17px; colorize: root.settings-page == i ? Theme.teal : Theme.dim; } }
+                    Text { text: p.t; font-size: 14px; font-weight: root.settings-page == i ? 600 : 500; color: root.settings-page == i ? Theme.text : Theme.dim; vertical-alignment: center; }
+                }
+                pg-ta := TouchArea { mouse-cursor: pointer; clicked => { root.settings-page = i; root.set-scroll-target = 0px; root.set-scroll = 0px; } }
+            }
+            Rectangle { }
+            Btn { text: "Close"; icon: Icons.x; clicked => { root.settings-close(); } }
+        }
+        Rectangle { x: 260px; width: 1px; background: Theme.line; }
+        // the page, scrolled by the wheel
+        set-wheel := TouchArea {
+            x: 261px;
+            width: parent.width - 261px;
+            scroll-event(e) => {
+                root.set-scroll-target = clamp(root.set-scroll-target - e.delta-y * 100 / 60, 0px, max(0px, set-col.preferred-height + 80px - self.height));
+                root.wheel-used();
+                return accept;
+            }
+            Rectangle {
+                clip: true;
+                // as tall as its content (filling the page spread the free room between the rows)
+                // the page's column, in the middle of the space beside the settings menu
+                set-col := VerticalLayout {
+                    x: max(48px, (parent.width - self.width) / 2);
+                    y: 36px - root.set-scroll;
+                    width: min(820px, parent.width - 96px);
+                    height: self.preferred-height;
+                    alignment: start;
+                    spacing: 26px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: root.settings-page == 0 ? "Playback" : root.settings-page == 1 ? "Library" : root.settings-page == 2 ? "System" : root.settings-page == 3 ? "Keyboard shortcuts" : "About TVIMP";
+                            font-family: Theme.head;
+                            font-size: 34px;
+                            font-weight: 700;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: root.settings-page == 0 ? "How tracks sound and follow each other." : root.settings-page == 1 ? "The folders TVIMP reads, and how it lists them." : root.settings-page == 2 ? "TVIMP and the world around it: Discord, Last.fm, the default player, Explorer, the tray." : root.settings-page == 3 ? "Every key TVIMP listens to. Change one: press Change, then the new key. Escape cancels." : "";
+                            font-size: 14px;
+                            color: Theme.dim;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // ---------------- playback
+                    if root.settings-page == 0: VerticalLayout {
+                        spacing: 26px;
+                        SettingsCard {
+                            title: "LOUDNESS";
+                            OptionRow { title: "Normalize loudness"; text: root.bit-perfect ? "Normal mode only: it changes the samples." : "Tracks louder than the target play quieter, so nothing jumps out. Quieter ones stay as they are."; on: root.normalize; enabled: !root.bit-perfect; toggled(v) => { root.out-normalize(v); } }
+                            HorizontalLayout {
+                                visible: root.normalize && !root.bit-perfect;
+                                height: self.visible ? 44px : 0px;
+                                padding-left: 18px;
+                                padding-right: 14px;
+                                padding-bottom: 8px;
+                                spacing: 6px;
+                                for o in [{ label: "Spotify  \u{2212}14", lufs: -14.0 }, { label: "Louder  \u{2212}11", lufs: -11.0 }, { label: "Loudest  \u{2212}8", lufs: -8.0 }]: Rectangle {
+                                    property <bool> on: abs(root.norm-target - o.lufs) < 0.1;
+                                    horizontal-stretch: 1;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: self.on ? #2fe6c066 : Theme.line2;
+                                    background: self.on ? #2fe6c01a : (snt-ta.has-hover ? #ffffff0d : #ffffff05);
+                                    Text { text: o.label; font-size: 12px; font-weight: 600; color: parent.on ? #9fe9d6 : Theme.dim; horizontal-alignment: center; vertical-alignment: center; }
+                                    snt-ta := TouchArea { mouse-cursor: pointer; clicked => { root.out-norm-target(o.lufs); } }
+                                }
+                            }
+                            OptionRow { title: "Album mode"; text: "The whole album is turned down as one, so its quiet and loud tracks keep their difference."; on: root.norm-album; enabled: !root.bit-perfect && root.normalize; toggled(v) => { root.out-norm-album(v); } }
+                        }
+                        SettingsCard {
+                            title: "BETWEEN TRACKS";
+                            OptionRow { title: "Gapless"; text: "One track flows into the next without a gap (live albums, mixes)."; on: root.gapless; toggled(v) => { root.out-gapless(v); } }
+                            OptionRow { title: root.crossfade-secs > 0 ? "Crossfade  \u{00b7}  " + round(root.crossfade-secs) + " s" : "Crossfade"; text: root.bit-perfect ? "Normal mode only: blending two tracks changes the samples." : "Blends the end of a track into the next. Albums stay gapless."; on: root.crossfade-secs > 0; enabled: !root.bit-perfect; toggled(v) => { root.out-crossfade(v ? 6 : 0); } }
+                            HorizontalLayout {
+                                visible: root.crossfade-secs > 0 && !root.bit-perfect;
+                                height: self.visible ? 46px : 0px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                padding-bottom: 10px;
+                                spacing: 12px;
+                                Text { text: "1 s"; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                                // centred on the labels' line (a bare 22 px slider sits at the top of the row)
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Slider { value: (root.crossfade-secs - 1) / 11; moved(v) => { root.out-crossfade(1 + round(v * 11)); } committed(v) => { root.out-crossfade(1 + round(v * 11)); } }
+                                }
+                                Text { text: "12 s"; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                            }
+                            OptionRow { title: "Keep playing similar music"; text: "When the queue ends, a radio from its last track continues (tempo, genre, loudness)."; on: root.autoplay; toggled(v) => { root.out-autoplay(v); } }
+                            OptionRow { title: "Release the device on pause"; text: root.bit-perfect ? "Exclusive mode mutes other apps; pausing gives the device back to them." : "Bit-perfect mode only."; on: root.release-on-pause; enabled: root.bit-perfect; toggled(v) => { root.out-release(v); } }
+                        }
+                        SettingsCard {
+                            title: "FULL-SCREEN PLAYER";
+                            OptionRow { title: "Spinning disc"; text: "The cover turns like a record (as fast as the music plays). Off: a still cover."; on: !root.still-cover; toggled(v) => { root.out-still-cover(!v); } }
+                            OptionRow { title: "Disc pulses with the bass"; text: "The record swells on kicks and drops. Never during a crossfade."; on: root.disc-pulse; toggled(v) => { root.out-disc-pulse(v); } }
+                            OptionRow { title: "Background visualizer"; text: "The visualizer, blurred, behind the whole window."; on: root.bg-vis; toggled(v) => { root.toggle-bg-vis(); } }
+                        }
+                    }
+                    // ---------------- library
+                    if root.settings-page == 1: VerticalLayout {
+                        spacing: 26px;
+                        SettingsCard {
+                            title: "FOLDERS";
+                            for r[i] in root.roots-list: HorizontalLayout {
+                                height: 48px;
+                                padding-left: 18px;
+                                padding-right: 10px;
+                                spacing: 12px;
+                                VerticalLayout { alignment: center; Ico { source: Icons.hard-drive; size: 17px; colorize: Theme.dim; } }
+                                Text { text: r; font-size: 14px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                VerticalLayout { alignment: center; IconBtn { icon: Icons.x; size: 32px; icon-size: 15px; boxed: false; tip: "Remove from the library (files stay)"; clicked => { root.remove-root-at(i); } } }
+                            }
+                            HorizontalLayout {
+                                padding: 10px;
+                                padding-left: 18px;
+                                spacing: 10px;
+                                alignment: start;
+                                Btn { text: "Add a folder"; icon: Icons.folder-plus; clicked => { root.add-root(); } }
+                                Btn { text: "Rescan"; icon: Icons.refresh-cw; clicked => { root.rescan-library(); } }
+                            }
+                        }
+                        SettingsCard {
+                            title: "LISTING";
+                            OptionRow { title: "Unbox subfolders"; text: "A folder lists every track inside it, subfolders included, as if there were none."; on: root.flatten; toggled(v) => { root.toggle-flatten(); } }
+                        }
+                    }
+                    // ---------------- system
+                    if root.settings-page == 2: VerticalLayout {
+                        spacing: 26px;
+                        SettingsCard {
+                            title: "ONLINE";
+                            OptionRow {
+                                title: "Discord";
+                                text: "Your Discord profile shows \u{201c}Listening to TVIMP\u{201d} with the track and its time (Discord has to run on this PC). Paused: nothing shown.";
+                                on: root.discord-on;
+                                toggled(v) => { root.discord-toggle(v); }
+                            }
+                            if root.discord-on: SetField {
+                                label: "Application ID";
+                                hint: root.discord-app-id == "" ? "Needed once: discord.com/developers/applications \u{2192} New Application \u{2192} name it TVIMP \u{2192} copy the Application ID here." : "The name Discord shows is the application's name.";
+                                value: root.discord-app-id;
+                                edited(t) => { root.discord-app-id-edited(t); }
+                            }
+                            if root.discord-on: OptionRow {
+                                title: "Covers on Discord";
+                                text: "Discord shows only pictures from the internet, so the cover is looked up in Apple's iTunes catalogue (artist and album leave this PC). Not found: the TVIMP logo.";
+                                on: root.discord-covers;
+                                toggled(v) => { root.discord-covers-toggle(v); }
+                            }
+                            OptionRow {
+                                title: "Last.fm";
+                                text: root.lastfm-user != "" ? "Scrobbling as " + root.lastfm-user + ": every track you play past half (or four minutes), and what plays now." : "Scrobbles what you play to your Last.fm profile. Offline plays wait and go out later.";
+                                on: root.lastfm-on;
+                                toggled(v) => { root.lastfm-toggle(v); }
+                            }
+                            if root.lastfm-on && root.lastfm-user == "": SetField {
+                                label: "API key";
+                                hint: "Free, once: last.fm/api/account/create (any app name, e.g. TVIMP; no callback URL).";
+                                value: root.lastfm-key;
+                                edited(t) => { root.lastfm-key-edited(t); }
+                            }
+                            if root.lastfm-on && root.lastfm-user == "": SetField {
+                                label: "Shared secret";
+                                value: root.lastfm-secret;
+                                secret: true;
+                                edited(t) => { root.lastfm-secret-edited(t); }
+                            }
+                            if root.lastfm-on && root.lastfm-user == "": ActionRow {
+                                title: root.lastfm-waiting ? "Allowed it in the browser?" : "Connect your Last.fm account";
+                                text: root.lastfm-status != "" ? root.lastfm-status : "Opens Last.fm in your browser, where you allow TVIMP to scrobble.";
+                                button: root.lastfm-waiting ? "Finish" : "Connect";
+                                clicked => { root.lastfm-connect(); }
+                            }
+                            if root.lastfm-user != "": ActionRow {
+                                title: "Connected as " + root.lastfm-user;
+                                text: "TVIMP keeps only the session it got from Last.fm, not your password.";
+                                button: "Disconnect";
+                                clicked => { root.lastfm-disconnect(); }
+                            }
+                        }
+                        SettingsCard {
+                            title: "WINDOWS";
+                            ActionRow {
+                                title: root.is-default-player ? "TVIMP opens your music files" : "Default music player";
+                                text: "Double-clicked audio files open in TVIMP (FLAC, MP3, M4A, OGG, OPUS, WAV and more). Windows asks you to confirm in its own window.";
+                                button: root.is-default-player ? "Set again" : "Make default";
+                                clicked => { root.sys-make-default(); }
+                            }
+                            OptionRow { title: "Explorer menu"; text: "\u{201c}Play with TVIMP\u{201d} and \u{201c}Add to TVIMP queue\u{201d} on audio files and folders."; on: root.explorer-menu-on; toggled(v) => { root.sys-explorer-menu(v); } }
+                            OptionRow { title: "Close to the tray"; text: "Closing the window keeps the music playing; TVIMP waits in the tray by the clock."; on: root.close-to-tray; toggled(v) => { root.out-close-to-tray(v); } }
+                            OptionRow { title: "Always on top"; text: "The window stays above other windows."; on: root.on-top; toggled(v) => { root.out-on-top(v); } }
+                        }
+                    }
+                    // ---------------- shortcuts
+                    if root.settings-page == 3: VerticalLayout {
+                        spacing: 4px;
+                        for k in root.shortcuts: Rectangle {
+                            height: k.header ? 44px : 46px;
+                            border-radius: 10px;
+                            background: !k.header && sk-ta.has-hover ? #ffffff07 : transparent;
+                            sk-ta := TouchArea { }
+                            if k.header: Text {
+                                x: 2px;
+                                y: parent.height - self.height - 6px;
+                                text: k.label;
+                                font-family: Theme.head;
+                                font-size: 12px;
+                                font-weight: 600;
+                                letter-spacing: 1.8px;
+                                color: Theme.dim;
+                            }
+                            if !k.header: HorizontalLayout {
+                                padding-left: 18px;
+                                padding-right: 8px;
+                                spacing: 10px;
+                                Text { text: k.label; font-size: 14px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                                // the keys, or the prompt while it waits
+                                if root.capturing == k.id: Text { text: "Press the new key \u{00b7} Esc cancels"; font-size: 13px; font-weight: 600; color: Theme.teal; vertical-alignment: center; }
+                                if root.capturing != k.id: HorizontalLayout {
+                                    spacing: 4px;
+                                    alignment: end;
+                                    for part in k.keys: VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 26px;
+                                            width: max(26px, kc.preferred-width + 14px);
+                                            border-radius: 7px;
+                                            background: #ffffff0d;
+                                            border-width: 1px;
+                                            border-color: Theme.line2;
+                                            kc := Text { text: part; font-size: 12px; font-weight: 600; color: Theme.text; }
+                                        }
+                                    }
+                                }
+                                VerticalLayout { alignment: center; Btn { text: root.capturing == k.id ? "Cancel" : "Change"; has-icon: false; clicked => { if root.capturing == k.id { root.shortcut-change(""); } else { root.shortcut-change(k.id); } } } }
+                                VerticalLayout {
+                                    alignment: center;
+                                    width: 36px;
+                                    if k.changed: IconBtn { icon: Icons.refresh-cw; size: 32px; icon-size: 14px; boxed: false; tip: "Back to the default"; clicked => { root.shortcut-reset(k.id); } }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-top: 16px;
+                            alignment: start;
+                            Btn { text: "Reset all shortcuts"; icon: Icons.refresh-cw; clicked => { root.shortcut-reset(""); } }
+                        }
+                    }
+                    // ---------------- about
+                    if root.settings-page == 4: VerticalLayout {
+                        spacing: 10px;
+                        Text { text: "TVIMP " + root.app-version; font-family: Theme.head; font-size: 20px; font-weight: 700; color: Theme.text; }
+                        Text { text: "A local music player with a quality-aware library: bit-perfect output, loudness and tempo analysis, a sound deck, crossfade and a full-screen player."; font-size: 14px; color: Theme.dim; wrap: word-wrap; }
+                        Rectangle { height: 8px; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Btn { text: "Made by TomasekValla"; has-icon: false; clicked => { root.open-link("https://tomasekvalla.cz"); } }
+                        }
+                        Rectangle { height: 8px; }
+                        SettingsCard {
+                            title: "UPDATES";
+                            ActionRow {
+                                title: root.update-ready ? root.update-status : "Updates";
+                                text: root.update-ready ? "Downloads the new TVIMP from GitHub, checks its signature, and restarts. Your settings and queue stay." : (root.update-status != "" ? root.update-status : "New versions come from github.com/TomasekValla/TVIMP, signed.");
+                                button: root.update-ready ? "Install and restart" : "Check now";
+                                clicked => { if root.update-ready { root.update-install(); } else { root.update-check(); } }
+                            }
+                            OptionRow { title: "Look for updates at start"; text: "A quick question to GitHub a little after TVIMP starts; nothing installs without you."; on: root.update-auto; toggled(v) => { root.update-auto-set(v); } }
+                        }
+                        Rectangle { height: 8px; }
+                        Text { text: "Licence: GPL-3.0. Fonts: Chakra Petch and Onest (SIL Open Font License), Noto Sans SC (SIL OFL). Icons: Lucide (ISC)."; font-size: 12px; color: Theme.faint; wrap: word-wrap; }
+                    }
+                    Rectangle { height: 40px; }
+                }
+            }
+        }
+    }
+
+    // ---- context menu
+    if root.menu-open: TouchArea {
+        clicked => { root.menu-open = false; }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right { root.menu-open = false; }
+        }
+    }
+    if root.menu-open: Rectangle {
+        property <float> appear: 0;
+        init => { self.appear = 1; }
+        animate appear { duration: 120ms; easing: Motion.out; }
+        opacity: self.appear;
+        x: min(root.menu-x, root.width - 260px);
+        y: min(root.menu-y, root.height - self.height - 8px);
+        width: 250px;
+        height: menu-col.preferred-height;
+        border-radius: 14px;
+        background: #151b27;
+        border-width: 1px;
+        border-color: #ffffff26;
+        drop-shadow-blur: 30px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #000000cc;
+        menu-col := VerticalLayout {
+            padding: 6px;
+            for m in root.menu-items: Rectangle {
+                height: m.separator ? 9px : 36px;
+                border-radius: 9px;
+                background: !m.separator && mta.has-hover ? (m.danger ? #ff6b6b18 : #ffffff0d) : transparent;
+                if m.separator: Rectangle { height: 1px; background: Theme.line; }
+                if !m.separator: HorizontalLayout {
+                    padding-left: 10px;
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; Ico { source: m.icon; size: 16px; colorize: m.danger ? Theme.bad : Theme.dim; } }
+                    Text { text: m.text; font-size: 14px; color: m.danger ? Theme.bad : Theme.text; vertical-alignment: center; }
+                }
+                mta := TouchArea {
+                    enabled: !m.separator;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.menu-open = false;
+                        root.menu-pick(m.id);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- dialog (rename prompt / confirmation); not an `if`, so the input can be focused from Rust
+    dlg := Rectangle {
+        visible: root.dlg-open;
+        background: #000000a6;
+        TouchArea { clicked => { root.dlg-cancel(); } }
+        Rectangle {
+            width: 520px;
+            height: dlg-col.preferred-height;
+            border-radius: 22px;
+            background: #121722;
+            border-width: 1px;
+            border-color: Theme.line2;
+            drop-shadow-blur: 50px;
+            drop-shadow-offset-y: 20px;
+            drop-shadow-color: #000000cc;
+            TouchArea { }
+            dlg-col := VerticalLayout {
+                padding: 26px;
+                spacing: 12px;
+                Text { text: root.dlg-title; font-family: Theme.head; font-size: 22px; font-weight: 700; color: Theme.text; }
+                Text { text: root.dlg-text; font-size: 14px; color: Theme.dim; wrap: word-wrap; }
+                Rectangle {
+                    visible: root.dlg-input;
+                    height: root.dlg-input ? 44px : 0;
+                    border-radius: 12px;
+                    background: #ffffff0b;
+                    border-width: 1px;
+                    border-color: dlg-in.has-focus ? #2fe6c066 : Theme.line2;
+                    dlg-suffix-t := Text {
+                        x: parent.width - self.width - 14px;
+                        text: root.dlg-suffix;
+                        font-size: 15px;
+                        color: Theme.faint;
+                        vertical-alignment: center;
+                    }
+                    dlg-in := TextInput {
+                        x: 14px;
+                        width: parent.width - 28px - (root.dlg-suffix != "" ? dlg-suffix-t.width + 8px : 0px);
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text <=> root.dlg-value;
+                        font-size: 15px;
+                        color: Theme.text;
+                        single-line: true;
+                        selection-background-color: #2fe6c055;
+                        accepted => { root.dlg-accept(self.text); }
+                        key-pressed(e) => {
+                            if e.text == Key.Escape { root.dlg-cancel(); return accept; }
+                            return reject;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-top: 8px;
+                    spacing: 10px;
+                    alignment: end;
+                    Btn { text: "Cancel"; has-icon: false; clicked => { root.dlg-cancel(); } }
+                    Rectangle {
+                        height: 40px;
+                        width: dlg-ok-t.preferred-width + 36px;
+                        border-radius: 12px;
+                        background: root.dlg-danger ? (dok.has-hover ? #ff6b6b : #e2534f) : transparent;
+                        if !root.dlg-danger: BrandFill { width: parent.width; height: parent.height; radius: 12px; }
+                        dlg-ok-t := Text { text: root.dlg-ok; font-size: 14px; font-weight: 600; color: #ffffff; }
+                        dok := TouchArea { mouse-cursor: pointer; clicked => { root.dlg-accept(root.dlg-value); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- properties and tags
+    if root.props-open: Rectangle {
+        background: #000000a6;
+        TouchArea { clicked => { root.props-close(); } }
+        Rectangle {
+            width: min(820px, root.width - 64px);
+            height: min(props-col.preferred-height, root.height - 64px);
+            border-radius: 22px;
+            background: #121722;
+            border-width: 1px;
+            border-color: Theme.line2;
+            TouchArea { }
+            props-col := VerticalLayout {
+                padding: 26px;
+                spacing: 18px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "PROPERTIES AND TAGS"; font-family: Theme.head; font-size: 12px; font-weight: 600; letter-spacing: 1.8px; color: Theme.teal; }
+                    Marquee { text: root.props-title; font-family: Theme.head; font-size: 22px; font-weight: 700; active: true; delay-ms: 600; use-elide: false; }
+                }
+                HorizontalLayout {
+                    spacing: 28px;
+                    // editable tags
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        for f[i] in root.props-fields: HorizontalLayout {
+                            spacing: 12px;
+                            height: 38px;
+                            Text { width: 96px; text: f.label; font-size: 13px; color: Theme.dim; vertical-alignment: center; }
+                            Rectangle {
+                                border-radius: 10px;
+                                background: #ffffff0b;
+                                border-width: 1px;
+                                border-color: pf-in.has-focus ? #2fe6c066 : Theme.line2;
+                                // grey hint while the field is empty
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    text: f.hint;
+                                    font-size: 14px;
+                                    color: Theme.faint;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    visible: pf-in.text == "";
+                                }
+                                pf-in := TextInput {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    text: f.value;
+                                    font-size: 14px;
+                                    color: Theme.text;
+                                    single-line: true;
+                                    selection-background-color: #2fe6c055;
+                                    edited => { root.props-edit(i, self.text); }
+                                    accepted => { root.props-save(); }
+                                    key-pressed(e) => {
+                                        if e.text == Key.Escape { root.props-close(); return accept; }
+                                        return reject;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // file details
+                    Rectangle {
+                        width: 1px;
+                        background: Theme.line;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        alignment: start;
+                        for p in root.props-info: HorizontalLayout {
+                            spacing: 12px;
+                            height: 38px;
+                            Text { width: 92px; text: p.label; font-size: 13px; color: Theme.faint; vertical-alignment: center; }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                pi-ta := TouchArea { }
+                                Marquee { width: parent.width; text: p.value; font-size: 13px; tcolor: Theme.text; active: pi-ta.has-hover; fade-color: #121722; }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "Tags are written into the file; the sound is copied as it is."; font-size: 12px; color: Theme.faint; vertical-alignment: center; horizontal-stretch: 1; }
+                    Btn { text: "Cancel"; has-icon: false; clicked => { root.props-close(); } }
+                    Rectangle {
+                        height: 40px;
+                        width: ps-t.preferred-width + 36px;
+                        border-radius: 12px;
+                        opacity: root.props-busy ? 0.6 : 1;
+                        BrandFill { width: parent.width; height: parent.height; radius: 12px; }
+                        ps-t := Text { text: root.props-busy ? "Saving" : "Save tags"; font-size: 14px; font-weight: 600; color: #04101c; }
+                        TouchArea { enabled: !root.props-busy; mouse-cursor: pointer; clicked => { root.props-save(); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- tooltip: off for now - Slint 1.16 reports wrong absolute positions inside layouts, so it appeared
+    // hundreds of px away from its button. Shortcuts are explained on the shortcuts page instead.
+    if false && Tip.show: Rectangle {
+        x: clamp(Tip.x - self.width / 2, 8px, root.width - self.width - 8px);
+        y: Tip.y;
+        width: tip-text.preferred-width + 20px;
+        height: 28px;
+        border-radius: 8px;
+        background: #1b2130f4;
+        border-width: 1px;
+        border-color: Theme.line2;
+        tip-text := Text { text: Tip.text; font-size: 12px; color: Theme.text; }
+    }
+
+    // ---- toast
+    if root.toast != "": Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.height - 92px - 64px;
+        width: toast-text.preferred-width + 36px;
+        height: 40px;
+        border-radius: 12px;
+        background: #1b2130f4;
+        border-width: 1px;
+        border-color: Theme.line2;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: #00000099;
+        toast-text := Text { text: root.toast; font-size: 14px; color: Theme.text; }
+    }
+
+    public function focus-search() { input.focus(); }
+    // typing in the library starts a search with what was typed (the cursor goes to the end)
+    public function search-type(text: string) {
+        root.query = text;
+        input.focus();
+        input.set-selection-offsets(9999, 9999);
+        root.search(text);
+    }
+    public function focus-main() { fs.focus(); }
+    public function dlg-focus() { dlg-in.focus(); dlg-in.select-all(); }
+    init => {
+        root.center-w = root.center-w-now;
+        root.win-w = self.width;
+        root.win-h = self.height;
+        fs.focus();
+    }
+}

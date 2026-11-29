@@ -1,0 +1,64 @@
+// Look of TVIMP: colours, type and motion. Fonts: Chakra Petch (headings, titles) + Onest (everything else), both
+// SIL OFL 1.1, assets/fonts/.
+
+import "../../../assets/fonts/Onest-Regular.ttf";
+import "../../../assets/fonts/Onest-Medium.ttf";
+import "../../../assets/fonts/Onest-SemiBold.ttf";
+import "../../../assets/fonts/Onest-Bold.ttf";
+import "../../../assets/fonts/ChakraPetch-Medium.ttf";
+import "../../../assets/fonts/ChakraPetch-SemiBold.ttf";
+import "../../../assets/fonts/ChakraPetch-Bold.ttf";
+
+export global Theme {
+    out property <color> bg: #05080c;
+    out property <color> panel: #070a0fd0;
+    out property <color> card: #121722;
+    out property <color> card-hover: #171d2a;
+    out property <color> line: #ffffff14;
+    out property <color> line2: #ffffff22;
+    out property <color> text: #eef1f7;
+    out property <color> dim: #98a2b6;
+    out property <color> faint: #626b7e;
+    out property <color> teal: #2fe6c0;
+    out property <color> violet: #8f66ff;
+    out property <color> warn: #f5c76b;
+    out property <color> bad: #ff6b6b;
+    out property <brush> brand: @linear-gradient(135deg, #00e6bd 0%, #8455ff 100%);
+    out property <string> body: "Onest";
+    out property <string> head: "Chakra Petch";
+    // the background visualizer is on: cards and panels let it through
+    in-out property <bool> see-through: false;
+}
+
+// Fast and subtle (Apple-like): short ease-out curves, no bounce.
+export global Motion {
+    out property <duration> fast: 120ms;
+    out property <duration> normal: 180ms;
+    out property <duration> slow: 260ms;
+    out property <easing> out: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+// Quality tier colours of the badges: 0 neutral, 1 low, 2 okay, 3 good, 4 excellent (greener = better).
+export global Tier {
+    pure public function bg(t: int) -> color {
+        if t == 4 { return #2fe6c014; }
+        if t == 3 { return #8fdca812; }
+        if t == 2 { return #e2cf9310; }
+        if t == 1 { return #f0909010; }
+        return #ffffff09;
+    }
+    pure public function fg(t: int) -> color {
+        if t == 4 { return #86ecd2; }
+        if t == 3 { return #b3dcbe; }
+        if t == 2 { return #d6caa6; }
+        if t == 1 { return #d9adad; }
+        return #a3acbe;
+    }
+    pure public function border(t: int) -> color {
+        if t == 4 { return #2fe6c02e; }
+        if t == 3 { return #8fdca826; }
+        if t == 2 { return #e2cf9322; }
+        if t == 1 { return #f0909022; }
+        return #ffffff10;
+    }
+}

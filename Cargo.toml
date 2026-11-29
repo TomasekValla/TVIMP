@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["crates/tvimp", "crates/tvimp-audio"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/TomasekValla/TVIMP"
+authors = ["TomasekValla"]
+rust-version = "1.98"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Audio decoding and analysis run in real time (and over whole files) in debug builds too.
+[profile.dev.package.ebur128]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.tvimp-audio]
+opt-level = 2
+
+[profile.dev.package.rustfft]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2

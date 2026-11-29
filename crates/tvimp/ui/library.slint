@@ -1,0 +1,525 @@
+// The centre of the main window: folder hero, subfolders and the tracks as cards / list / compact list.
+
+import { Theme, Motion, Tier } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Ico, Badge, Cover, Marquee, EqBars, Btn, Art, Fmt, PlayBtn, Bench } from "widgets.slint";
+
+export struct TrackItem {
+    id: int,
+    title: string,
+    artist: string,
+    // the genre tag (shown grey after the artist)
+    genre: string,
+    folder: string,
+    cover: image,
+    has-cover: bool,
+    art: Art,
+    playing: bool,
+    // part of the selection (Ctrl / Shift click)
+    selected: bool,
+    codec: string,
+    codec-t: int,
+    bits: string,
+    bits-t: int,
+    rate: string,
+    rate-t: int,
+    kbps: string,
+    kbps-t: int,
+    size: string,
+    ch: string,
+    dur: string,
+    lufs: string,
+    bpm: string,
+    lufs-n: string,
+    bpm-n: string,
+    num: int,
+    analyzing: bool,
+}
+
+// One row on screen: which row of the list it shows (cards: a row of cards) and its covers, one per column.
+export struct RowSlot { r: int, covers: [image], has: [bool] }
+
+// One page's own list (library folder, albums, artists, smart lists, queue, search, an album / artist): its rows, the
+// slots on screen, how many cards each slot shows, and what shapes its rows. Every page keeps its own, so a page shown
+// again has its rows drawn already (src/ui.rs `switch_pane`).
+export struct Pane { tracks: [TrackItem], slots: [RowSlot], shown: [int] }
+
+// A page's shape, apart from its lists: changing the shape (cards <-> list) must not touch the Pane record (Slint then
+// bound the page's rows again to the old slot data, and cards past the first column showed no cover).
+export struct PaneShape { view: int, searching: bool, lines: int, queue: bool }
+
+export struct SubItem {
+    folder: int,
+    name: string,
+    count: string,
+    cover: image,
+    has-cover: bool,
+    art: Art,
+    // search results: the section and the place in it
+    sec: int,
+    pos: int,
+    // the playing track is in this folder
+    playing: bool,
+}
+
+// A titled group of chips in the search results (artists, albums, folders, lyric lines).
+export struct ChipSection { title: string, count: int }
+
+// All badges of a track, wrapping onto new lines inside `width` (each badge goes after the previous one, or to the
+// start of the next line when it does not fit).
+export component WrapBadges inherits Rectangle {
+    in property <TrackItem> t;
+    property <length> gap: 4px;
+    property <length> lh: b1.height;
+    property <length> h1: b1.width > 0 ? b1.width + gap : 0;
+    // x positions: after the previous one if it fits, else a new line
+    property <length> x2: b1.x + h1 + b2.width <= root.width ? b1.x + h1 : 0;
+    property <length> y2: b1.x + h1 + b2.width <= root.width ? b1.y : b1.y + lh + gap;
+    property <length> e2: b2.width > 0 ? b2.width + gap : 0;
+    property <length> x3: x2 + e2 + b3.width <= root.width ? x2 + e2 : 0;
+    property <length> y3: x2 + e2 + b3.width <= root.width ? y2 : y2 + lh + gap;
+    property <length> e3: b3.width > 0 ? b3.width + gap : 0;
+    property <length> x4: x3 + e3 + b4.width <= root.width ? x3 + e3 : 0;
+    property <length> y4: x3 + e3 + b4.width <= root.width ? y3 : y3 + lh + gap;
+    property <length> e4: b4.width > 0 ? b4.width + gap : 0;
+    property <length> x5: x4 + e4 + b5.width <= root.width ? x4 + e4 : 0;
+    property <length> y5: x4 + e4 + b5.width <= root.width ? y4 : y4 + lh + gap;
+    property <length> e5: b5.width > 0 ? b5.width + gap : 0;
+    property <length> x6: x5 + e5 + b6.width <= root.width ? x5 + e5 : 0;
+    property <length> y6: x5 + e5 + b6.width <= root.width ? y5 : y5 + lh + gap;
+    property <length> e6: b6.width > 0 ? b6.width + gap : 0;
+    property <length> x7: x6 + e6 + b7.width <= root.width ? x6 + e6 : 0;
+    property <length> y7: x6 + e6 + b7.width <= root.width ? y6 : y6 + lh + gap;
+    property <length> e7: b7.width > 0 ? b7.width + gap : 0;
+    property <length> x8: x7 + e7 + b8.width <= root.width ? x7 + e7 : 0;
+    property <length> y8: x7 + e7 + b8.width <= root.width ? y7 : y7 + lh + gap;
+    property <length> e8: b8.width > 0 ? b8.width + gap : 0;
+    property <length> x9: x8 + e8 + b9.width <= root.width ? x8 + e8 : 0;
+    property <length> y9: x8 + e8 + b9.width <= root.width ? y8 : y8 + lh + gap;
+    // the width of all badges on one line (a caller can shrink to it to centre the row)
+    out property <length> line-w: max(0px, h1 + e2 + e3 + e4 + e5 + e6 + e7 + e8 + (b9.width > 0 ? b9.width + gap : 0) - gap);
+    // height of the lines actually used
+    out property <length> content-h: max(max(max(b1.y + (b1.width > 0 ? lh : 0), b2.y + (b2.width > 0 ? lh : 0)), max(b3.y + (b3.width > 0 ? lh : 0), b4.y + (b4.width > 0 ? lh : 0))), max(max(b5.y + (b5.width > 0 ? lh : 0), b6.y + (b6.width > 0 ? lh : 0)), max(max(b7.y + (b7.width > 0 ? lh : 0), b8.y + (b8.width > 0 ? lh : 0)), b9.y + (b9.width > 0 ? lh : 0))));
+    b1 := Badge { x: 0; y: 0; text: root.t.codec; tier: root.t.codec-t; }
+    b2 := Badge { x: root.x2; y: root.y2; text: root.t.bits; tier: root.t.bits-t; }
+    b3 := Badge { x: root.x3; y: root.y3; text: root.t.rate; tier: root.t.rate-t; }
+    b4 := Badge { x: root.x4; y: root.y4; text: root.t.kbps; tier: root.t.kbps-t; }
+    b5 := Badge { x: root.x5; y: root.y5; text: root.t.size; }
+    b6 := Badge { x: root.x6; y: root.y6; text: root.t.ch; }
+    b7 := Badge { x: root.x7; y: root.y7; text: root.t.dur; }
+    b8 := Badge { x: root.x8; y: root.y8; text: root.t.lufs; }
+    b9 := Badge { x: root.x9; y: root.y9; text: root.t.bpm; }
+}
+
+// One line of the quality badges (list views): what does not fit is cut with a fade.
+export component LineBadges inherits Rectangle {
+    in property <TrackItem> t;
+    in property <color> fade-color: Theme.bg;
+    // taller than a badge, so the clip (for the fade on the right) never cuts their bottom edge
+    clip: true;
+    height: 24px;
+    min-width: 0px;
+    lb-row := HorizontalLayout {
+        y: (parent.height - 20px) / 2;
+        height: 20px;
+        spacing: 4px;
+        alignment: start;
+        Badge { text: root.t.codec; tier: root.t.codec-t; }
+        Badge { text: root.t.bits; tier: root.t.bits-t; }
+        Badge { text: root.t.rate; tier: root.t.rate-t; }
+        Badge { text: root.t.kbps; tier: root.t.kbps-t; }
+        Badge { text: root.t.size; }
+    }
+    if lb-row.preferred-width > root.width: Rectangle {
+        x: parent.width - 18px;
+        width: 18px;
+        background: @linear-gradient(90deg, root.fade-color.transparentize(1) 0%, root.fade-color 100%);
+    }
+}
+
+export component TrackCard inherits Rectangle {
+    in property <TrackItem> t;
+    // the cover comes with the row slot, not with the track list (changing the list redrew every row)
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> show-folder;
+    callback play(int);
+    callback fullscreen(int);
+    callback menu(int, length, length);
+    // a plain click: the album (or the album / artist / list of a card on those pages); false = shown already
+    callback open(int) -> bool;
+    // the middle button starts auto-scrolling (at this window position)
+    callback middle(length, length);
+    property <bool> mods;
+    // one pointer area over the whole card (on top of everything): its hover never flickers when the pointer moves
+    // onto a button, and the buttons are hit by position
+    property <bool> hover: ta.has-hover;
+    property <bool> btn-y: ta.mouse-y >= cv.y + cv.height - 50px && ta.mouse-y < cv.y + cv.height - 10px;
+    property <bool> on-fs: root.hover && root.btn-y && ta.mouse-x >= cv.x + 10px && ta.mouse-x < cv.x + 50px;
+    property <bool> on-play: root.hover && root.btn-y && ta.mouse-x >= cv.x + cv.width - 50px && ta.mouse-x < cv.x + cv.width - 10px;
+    in property <int> idx;
+    callback select(int, bool, bool);
+    property <color> fill: t.selected ? #1a202c : hover ? (Theme.see-through ? #171d2ad0 : Theme.card-hover) : (Theme.see-through ? #121722a6 : Theme.card);
+    // the card's face and its shadow are drawn live (the shadow reaches outside the card, and only shows on hover)
+    Rectangle {
+        border-radius: 18px;
+        background: root.fill;
+        border-width: 1px;
+        border-color: root.t.selected ? #ffffff38 : root.t.playing ? #2fe6c055 : Theme.line;
+        // the shadow only while hovered: without blur it stayed as a hard dark band under every card
+        drop-shadow-blur: root.hover ? 36px : 0;
+        drop-shadow-offset-y: 16px;
+        drop-shadow-color: root.hover ? #00000088 : #00000000;
+        animate background, drop-shadow-blur, drop-shadow-color { duration: Motion.normal; easing: Motion.out; }
+    }
+    // what is on the card is drawn once into a picture that scrolling only moves (like the list rows): drawing ~30
+    // cards with their covers, texts and badges from scratch took 4 ms a frame, a whole 240 Hz frame
+    Rectangle {
+    cache-rendering-hint: !Bench.has(256) && !root.hover;
+    VerticalLayout {
+        padding: 10px;
+        padding-bottom: 12px;
+        spacing: 0;
+        if root.show-folder: HorizontalLayout {
+            spacing: 5px;
+            padding-bottom: 8px;
+            padding-left: 2px;
+            Ico { source: Icons.folder; size: 12px; colorize: Theme.faint; }
+            Marquee { text: root.t.folder; font-size: 12px; tcolor: Theme.faint; active: root.hover; }
+        }
+        cv := Rectangle {
+            height: self.width;
+            Cover { follow-gen: false; visible: !Bench.has(4); image: root.cover; has-image: root.has-cover; radius: 12px; art: root.t.art; hide-caption: root.hover; }
+            // playing: small bars in a dark pill on the cover (the title keeps its left edge)
+            if root.t.playing: Rectangle {
+                x: 10px;
+                y: 10px;
+                width: 30px;
+                height: 26px;
+                border-radius: 13px;
+                background: #000000b3;
+                EqBars { }
+            }
+            // on hover: full screen (bottom left) and play (bottom right), the same size on one line; they only fade
+            // (a slide moved them under the pointer and back)
+            Rectangle {
+                x: 10px;
+                y: parent.height - 50px;
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: root.on-fs ? #000000e6 : #000000aa;
+                border-width: 1px;
+                border-color: root.on-fs ? #ffffff59 : #ffffff24;
+                opacity: root.hover ? 1 : 0;
+                // gone while faded out: Slint draws a faded element with children into a layer of its own, even at
+                // opacity 0 (two extra GPU layers on every card, a slow first frame for each new row of cards)
+                visible: self.opacity > 0.005;
+                animate opacity { duration: Motion.fast; }
+                animate background, border-color { duration: Motion.fast; }
+                Ico { source: Icons.maximize-2; size: 16px; colorize: #ffffff; }
+            }
+            Rectangle {
+                x: parent.width - 50px;
+                y: parent.height - 50px;
+                width: 40px;
+                height: 40px;
+                opacity: root.hover ? 1 : 0;
+                // gone while faded out: Slint draws a faded element with children into a layer of its own, even at
+                // opacity 0 (two extra GPU layers on every card, a slow first frame for each new row of cards)
+                visible: self.opacity > 0.005;
+                animate opacity { duration: Motion.fast; }
+                PlayBtn { d: 40px; }
+                Rectangle {
+                    border-radius: 20px;
+                    background: root.on-play ? #ffffff2e : #ffffff00;
+                    animate background { duration: Motion.fast; }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-top: 10px;
+            padding-left: 2px;
+            padding-right: 2px;
+            Marquee {
+                visible: !Bench.has(2);
+                text: root.t.title;
+                font-size: 15px;
+                font-weight: 600;
+                active: root.hover;
+                fade-color: root.fill;
+                fades: !Theme.see-through;
+            }
+        }
+        Marquee {
+            visible: !Bench.has(2);
+            x: 2px;
+            width: parent.width - 24px;
+            text: Fmt.who(root.t.artist, root.t.genre);
+            font-size: 13px;
+            tcolor: Theme.dim;
+            active: root.hover;
+            fade-color: root.fill;
+            fades: !Theme.see-through;
+        }
+        Rectangle { height: 9px; }
+        WrapBadges {
+            visible: !Bench.has(1);
+            x: 2px;
+            width: parent.width - 22px;
+            t: root.t;
+            vertical-stretch: 1;
+        }
+    }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if root.on-play {
+                root.play(root.t.id);
+            } else if root.on-fs {
+                root.fullscreen(root.t.id);
+            } else if !root.mods {
+                if !root.open(root.t.id) {
+                    root.select(root.idx, false, false);
+                }
+            }
+        }
+        double-clicked => {
+            if !root.on-play && !root.on-fs {
+                root.play(root.t.id);
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.middle {
+                root.middle(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && !root.on-play && !root.on-fs {
+                root.mods = e.modifiers.control || e.modifiers.shift;
+                if root.mods {
+                    root.select(root.idx, e.modifiers.control, e.modifiers.shift);
+                }
+            }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.menu(root.t.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+}
+
+export component TrackRow inherits Rectangle {
+    // drawn once into a picture that scrolling only moves (redrawn when the row itself changes): drawing ~25 rows
+    // from scratch each frame kept the list far below 240 Hz
+    // (the hovered row draws live: its fading badge edges came out as a white line inside the cached picture)
+    cache-rendering-hint: !Bench.has(256) && !root.hover;
+    in property <TrackItem> t;
+    in property <image> cover;
+    in property <bool> has-cover;
+    in property <bool> compact;
+    in property <bool> show-folder;
+    in property <length> c-title;
+    in property <length> c-artist;
+    in property <length> c-badges;
+    callback play(int);
+    callback menu(int, length, length);
+    // the row's place in the view, the selection, and the queue view's drag grip and remove button
+    in property <int> idx;
+    in property <bool> queue-row;
+    callback select(int, bool, bool);
+    callback remove-row(int);
+    callback grip(int, int, length);
+    callback open(int) -> bool;
+    callback open-artist(int) -> bool;
+    callback middle(length, length);
+    property <bool> hover: ta.has-hover || grip-ta.has-hover || x-ta.has-hover || title-m.link-hover || who-m.link-hover || who-c.link-hover;
+    // opaque, so the marquee fades blend: hover a touch lighter, the selection lighter still
+    property <color> fill: t.selected ? (hover ? #181d27 : #141922) : (hover ? #0d1118 : Theme.bg);
+    border-radius: 10px;
+    background: hover || t.selected ? fill : transparent;
+    animate background { duration: Motion.fast; }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        double-clicked => { root.play(root.t.id); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.middle {
+                root.middle(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.select(root.idx, e.modifiers.control, e.modifiers.shift);
+            }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.menu(root.t.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 14px;
+        Rectangle {
+            width: 34px;
+            property <bool> show-grip: root.queue-row && !root.t.playing && root.hover;
+            if !root.t.playing && !self.show-grip: Text {
+                width: parent.width;
+                text: root.t.num;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                font-size: 13px;
+                color: Theme.faint;
+            }
+            if root.t.playing: EqBars { x: parent.width - 13px; }
+            Ico { x: parent.width - 18px; source: Icons.grip-vertical; size: 18px; colorize: grip-ta.has-hover || grip-ta.pressed ? Theme.text : Theme.dim; visible: parent.show-grip; }
+            grip-ta := TouchArea {
+                enabled: root.queue-row && !root.t.playing;
+                mouse-cursor: self.enabled ? MouseCursor.grab : MouseCursor.default;
+                property <length> y0;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        self.y0 = self.mouse-y;
+                        root.grip(root.idx, 0, 0px);
+                    }
+                    if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                        root.grip(root.idx, 2, self.mouse-y - self.y0);
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        root.grip(root.idx, 1, self.mouse-y - self.y0);
+                    }
+                }
+            }
+        }
+        // wrapped in a layout: an `if` directly in a layout gets a wrong position in Slint 1.16
+        HorizontalLayout {
+            if !root.compact: VerticalLayout {
+                alignment: center;
+                Cover { follow-gen: false; visible: !Bench.has(4); width: 44px; height: 44px; image: root.cover; has-image: root.has-cover; radius: 7px; art: root.t.art; }
+            }
+        }
+        VerticalLayout {
+            width: root.c-title;
+            alignment: center;
+            // no `if` here: toggling it left the title invisible in some rows (Slint 1.16)
+            HorizontalLayout {
+                visible: root.show-folder;
+                height: root.show-folder ? 16px : 0px;
+                spacing: 5px;
+                Ico { source: Icons.folder; size: 12px; colorize: Theme.faint; }
+                Marquee { text: root.t.folder; font-size: 12px; tcolor: Theme.faint; active: root.hover; }
+            }
+            title-m := Marquee {
+                visible: !Bench.has(2);
+                text: root.t.title;
+                font-size: root.compact ? 13px : 14px;
+                font-weight: 600;
+                tcolor: root.t.playing ? Theme.teal : Theme.text;
+                active: root.hover;
+                fade-color: root.fill;
+                fades: !Theme.see-through;
+                link: true;
+                link-clicked(mods) => {
+                    if mods || !root.open(root.t.id) {
+                        root.select(root.idx, false, false);
+                    }
+                }
+            }
+            // list view: artist and genre under the title (the compact view has its own column)
+            who-m := Marquee {
+                visible: !Bench.has(2) && !root.compact && Fmt.who(root.t.artist, root.t.genre) != "";
+                height: self.visible ? 18px : 0px;
+                text: Fmt.who(root.t.artist, root.t.genre);
+                font-size: 13px;
+                tcolor: Theme.dim;
+                active: root.hover;
+                fade-color: root.fill;
+                fades: !Theme.see-through;
+                link: root.t.artist != "";
+                link-clicked(mods) => {
+                    if mods || !root.open-artist(root.t.id) {
+                        root.select(root.idx, false, false);
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            width: root.c-artist;
+            alignment: center;
+            who-c := Marquee {
+                visible: root.compact;
+                text: Fmt.who(root.t.artist, root.t.genre);
+                font-size: 13px;
+                tcolor: Theme.dim;
+                active: root.hover;
+                fade-color: root.fill;
+                fades: !Theme.see-through;
+                link: root.compact && root.t.artist != "";
+                link-clicked(mods) => {
+                    if mods || !root.open-artist(root.t.id) {
+                        root.select(root.idx, false, false);
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            width: root.c-badges;
+            alignment: center;
+            LineBadges { visible: !Bench.has(1); t: root.t; fade-color: root.fill; }
+        }
+        Text { visible: !Bench.has(8); width: 56px; text: root.t.bpm-n; horizontal-alignment: right; vertical-alignment: center; font-size: 13px; color: Theme.dim; }
+        Text { visible: !Bench.has(8); width: 64px; text: root.t.lufs-n; horizontal-alignment: right; vertical-alignment: center; font-size: 13px; color: Theme.dim; }
+        Rectangle {
+            width: 60px;
+            property <bool> show-x: root.queue-row && !root.t.playing && root.hover;
+            Text { width: parent.width; text: root.t.dur; horizontal-alignment: right; vertical-alignment: center; font-size: 13px; color: Theme.dim; visible: !parent.show-x; }
+            // queue view: remove this row
+            Rectangle {
+                x: parent.width - 30px;
+                width: 30px;
+                height: 30px;
+                border-radius: 15px;
+                visible: parent.show-x;
+                background: x-ta.has-hover ? #ff6b6b22 : #ffffff0d;
+                Ico { source: Icons.x; size: 15px; colorize: x-ta.has-hover ? #ff8a8a : Theme.dim; }
+                x-ta := TouchArea { enabled: root.queue-row && !root.t.playing; mouse-cursor: pointer; clicked => { root.remove-row(root.idx); } }
+            }
+        }
+    }
+}
+
+export component SubChip inherits Rectangle {
+    in property <SubItem> s;
+    callback open(int);
+    height: 60px;
+    // nothing reaches into the next chip (a long second line did)
+    clip: true;
+    border-radius: 14px;
+    background: ta.has-hover ? (Theme.see-through ? #171d2ad0 : Theme.card-hover) : (Theme.see-through ? #121722a6 : Theme.card);
+    border-width: 1px;
+    border-color: Theme.line;
+    animate background { duration: Motion.fast; }
+    HorizontalLayout {
+        padding: 8px;
+        padding-right: 16px;
+        spacing: 12px;
+        Cover { follow-gen: false; width: 44px; height: 44px; image: root.s.cover; has-image: root.s.has-cover; radius: 10px; art: root.s.art; }
+        // a long lyric line or title stays inside the chip: the name glides on hover, the second line is cut
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            Marquee { text: root.s.name; font-size: 14px; font-weight: 600; tcolor: root.s.playing ? #9fe9d6 : Theme.text; active: ta.has-hover; min-width: 0px; }
+            Marquee { text: root.s.count; font-size: 12px; tcolor: Theme.faint; active: ta.has-hover; min-width: 0px; }
+        }
+        if root.s.playing: VerticalLayout { alignment: center; EqBars { } }
+    }
+    callback middle(length, length);
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open(root.s.folder); }
+        pointer-event(e) => {
+        if e.kind == PointerEventKind.down && e.button == PointerEventButton.middle {
+            root.middle(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+        }
+        }
+    }
+}
