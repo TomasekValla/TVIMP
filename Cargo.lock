@@ -5273,7 +5273,7 @@ dependencies = [
 
 [[package]]
 name = "tvimp"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "directories",
@@ -5295,7 +5295,7 @@ dependencies = [
 
 [[package]]
 name = "tvimp-audio"
-version = "0.1.1"
+version = "1.0.0"
 dependencies = [
  "ebur128",
  "libloading",
