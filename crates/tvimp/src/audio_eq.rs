@@ -177,6 +177,8 @@ pub struct Eq {
     rate: f64,
     pub band_db: [Vec<f64>; 7],
     pub total_db: Vec<f64>,
+    /// The headphone profile's response, when one is on (`POINTS` values).
+    pub extra_db: Option<Vec<f64>>,
     drag: Option<Drag>,
     /// Plot size in px (the paths are drawn in it).
     pub view: (f64, f64),
@@ -203,6 +205,7 @@ impl Eq {
             rate,
             band_db: std::array::from_fn(|_| vec![0.0; POINTS]),
             total_db: vec![0.0; POINTS],
+            extra_db: None,
             drag: None,
             view: (600.0, 260.0),
         };
@@ -505,7 +508,17 @@ pub fn show(w: &Deck<'_>, e: &Eq) {
     let (vw, vh) = e.view;
     w.set_eq_vw(vw as f32);
     w.set_eq_vh(vh as f32);
-    w.set_eq_total(curve_path(&e.total_db, vw, vh).into());
+    match &e.extra_db {
+        Some(x) => {
+            let both: Vec<f64> = e.total_db.iter().zip(x).map(|(a, b)| a + b).collect();
+            w.set_eq_total(curve_path(&both, vw, vh).into());
+            w.set_eq_profile(curve_path(x, vw, vh).into());
+        }
+        None => {
+            w.set_eq_total(curve_path(&e.total_db, vw, vh).into());
+            w.set_eq_profile("".into());
+        }
+    }
     update(w.get_eq_curves(), 
         (0..7)
             .map(|i| EqCurve {
@@ -613,9 +626,14 @@ pub fn show_presets(w: &Deck<'_>, active: Option<usize>) {
 }
 
 pub fn menu_items(e: &Eq, i: usize) -> Vec<EqMenuItem> {
-    let mut v: Vec<EqMenuItem> = TYPES.iter().map(|(k, name, icon)| EqMenuItem { name: (*name).into(), icon: (*icon).into(), active: e.bands[i].kind == *k }).collect();
+    shape_items(e.bands[i].kind, e.bands[i].on, "band")
+}
+
+/// The shapes and "Turn ... on / off" (`what`: a band or a filter).
+pub fn shape_items(kind: EqKind, on: bool, what: &str) -> Vec<EqMenuItem> {
+    let mut v: Vec<EqMenuItem> = TYPES.iter().map(|(k, name, icon)| EqMenuItem { name: (*name).into(), icon: (*icon).into(), active: kind == *k }).collect();
     v.push(EqMenuItem {
-        name: if e.bands[i].on { "Turn band off" } else { "Turn band on" }.into(),
+        name: format!("Turn {what} {}", if on { "off" } else { "on" }).into(),
         icon: "M12 3.5v8M7 6.6a7 7 0 1 0 10 0".into(),
         active: false,
     });

@@ -31,6 +31,8 @@ pub struct Config {
     pub release_on_pause: bool,
     pub device: Option<String>,
     pub bg_visualizer: bool,
+    /// Light mode: nothing moves by itself (for slow computers and long battery life).
+    pub light: bool,
     /// Full-screen player: a still cover instead of the spinning disc.
     pub still_cover: bool,
     pub discord: bool,
@@ -48,6 +50,10 @@ pub struct Config {
     /// The sound deck + EQ for all tracks, and the tracks that have their own (by path).
     pub sound: Option<crate::sound::Profile>,
     pub track_sound: HashMap<String, crate::sound::Profile>,
+    /// Preamp, headphone profile, dynamics (for every track).
+    pub tone: crate::tone::Tone,
+    /// What TVIMP last wrote to sound.json (a hash): anything else there is an edit from outside.
+    pub sound_file_seen: u64,
     pub window: Option<(i32, i32, u32, u32)>,
     pub maximized: bool,
     /// Where playback was when the app closed (the queue by path, the play order, the place in it, the time).
@@ -174,6 +180,7 @@ impl Default for Config {
             release_on_pause: true,
             device: None,
             bg_visualizer: false,
+            light: false,
             still_cover: false,
             discord: false,
             discord_app_id: String::new(),
@@ -186,6 +193,8 @@ impl Default for Config {
             shortcuts: Vec::new(),
             sound: None,
             track_sound: HashMap::new(),
+            tone: Default::default(),
+            sound_file_seen: 0,
             window: None,
             maximized: false,
             close_to_tray: false,

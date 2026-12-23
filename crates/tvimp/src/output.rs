@@ -1,4 +1,4 @@
-//! Where the sound goes: the output mode (Bit-perfect = WASAPI exclusive, the file's own samples, volume on the
+//! Where the sound goes: the output mode (Bit-perfect = exclusive (WASAPI, ALSA), the file's own samples, volume on the
 //! device's hardware; Normal = shared like Spotify, software volume, normalization and effects) and the device picker.
 
 use std::cell::RefCell;
@@ -80,7 +80,7 @@ pub fn fill_picker(ui: &MainWindow) {
     let mut rows = Vec::new();
     let default_name = DEVICES.with(|d| d.borrow().iter().find(|x| x.default).map(|x| x.name.clone())).unwrap_or_default();
     rows.push(OutputDevice {
-        name: "Follow the Windows default".into(),
+        name: if cfg!(windows) { "Follow the Windows default" } else { "Follow the system default" }.into(),
         note: if default_name.is_empty() { SharedString::default() } else { format!("Now: {default_name}").into() },
         selected: chosen.is_none(),
         bluetooth: false,
@@ -89,7 +89,7 @@ pub fn fill_picker(ui: &MainWindow) {
         for x in d.borrow().iter() {
             let mut note = Vec::new();
             if x.default {
-                note.push("Windows default");
+                note.push(if cfg!(windows) { "Windows default" } else { "Default for Bit-perfect" });
             }
             if x.bluetooth {
                 note.push("Bluetooth, never bit-perfect");

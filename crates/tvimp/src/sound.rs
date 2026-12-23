@@ -13,6 +13,7 @@ use tvimp_audio::dsp::{Band, EqKind, Params};
 
 use crate::audio_eq as eqm;
 use crate::audio_rack::Rack;
+use crate::tone;
 use crate::{Deck, MainWindow};
 
 pub struct Sound {
@@ -29,6 +30,9 @@ pub struct Sound {
     /// The playing track's path when its sound is its own ("Only this track").
     pub track_scope: Option<String>,
     rate: f64,
+    /// The headphone profiles on disk, and what is wrong with the unreadable files.
+    pub profiles: Vec<tone::Profile>,
+    pub bad_profiles: Vec<String>,
 }
 
 thread_local! {
@@ -46,6 +50,14 @@ pub struct Profile {
     /// kind, freq, q, gain, on
     pub bands: Vec<(u8, f64, f64, f64, bool)>,
     pub eq_bypass: bool,
+}
+
+impl Profile {
+    /// The EQ part: bands and bypass.
+    pub fn eq(&self) -> Option<([Band; 7], bool)> {
+        let v: Vec<Band> = self.bands.iter().map(|(k, f, q, g, on)| Band { kind: kind_of(*k), freq: *f, q: *q, gain: *g, on: *on }).collect();
+        v.try_into().ok().map(|b| (b, self.eq_bypass))
+    }
 }
 
 fn kind_id(k: EqKind) -> u8 {
@@ -89,10 +101,8 @@ impl Sound {
         for (i, v) in p.knobs.iter().enumerate().take(12) {
             self.rack.set_value(i, *v, false);
         }
-        if p.bands.len() == 7 {
-            for (b, (k, f, q, g, on)) in self.eq.bands.iter_mut().zip(p.bands.iter()) {
-                *b = Band { kind: kind_of(*k), freq: *f, q: *q, gain: *g, on: *on };
-            }
+        if let Some((bands, _)) = p.eq() {
+            self.eq.bands = bands;
         }
         self.eq.set_bypass(p.eq_bypass);
         self.eq.compute();
@@ -127,6 +137,108 @@ impl Sound {
     }
 }
 
+/// Tone settings (preamp, headphones, dynamics) as they are now.
+pub fn tone_now() -> tone::Tone {
+    crate::ui::app().map(|a| a.borrow().cfg.tone.clone()).unwrap_or_default()
+}
+
+/// The active EQ and tone, as sound.json holds them.
+pub fn state() -> Option<crate::sound_file::State> {
+    let s = get()?;
+    let sb = s.borrow();
+    Some(crate::sound_file::State { tone: tone_now(), eq_on: !sb.eq.bypass, bands: sb.eq.bands })
+}
+
+/// Whose EQ it is: "all" tracks or this "track" only.
+pub fn scope() -> &'static str {
+    if get().is_some_and(|s| s.borrow().track_scope.is_some()) { "track" } else { "all" }
+}
+
+pub fn rate() -> f64 {
+    get().map_or(48000.0, |s| s.borrow().rate)
+}
+
+pub fn profiles() -> (Vec<tone::Profile>, Vec<String>) {
+    get().map(|s| (s.borrow().profiles.clone(), s.borrow().bad_profiles.clone())).unwrap_or_default()
+}
+
+/// The preamp, the headphone profile and the dynamics join the deck's params (the player calls this last).
+pub fn fill_tone(p: &mut Params, reference: Option<f64>) {
+    let t = tone_now();
+    let Some(s) = get() else { return };
+    let sb = s.borrow();
+    t.fill(p, tone::find(&sb.profiles, &t.hp_profile), reference, sb.rate);
+}
+
+/// A sound from sound.json.
+pub fn apply_state(st: &crate::sound_file::State) {
+    let Some(s) = get() else { return };
+    if let Some(a) = crate::ui::app() {
+        a.borrow_mut().cfg.tone = st.tone.clone();
+    }
+    {
+        let mut sb = s.borrow_mut();
+        sb.eq_timer = None;
+        if sb.eq.bands != st.bands {
+            sb.eq.bands = st.bands;
+            sb.eq.active_preset = None;
+        }
+        sb.eq.set_bypass(!st.eq_on);
+    }
+    eq_changed(&s);
+    eq_presets_if_changed(&s);
+    crate::tone_ui::show();
+}
+
+/// The profile files changed on disk.
+pub fn reload_profiles() {
+    // an edit in the app is newer than the files; its own write comes in a moment and ends up here again
+    if crate::tone_ui::unsaved() {
+        return;
+    }
+    let Some(s) = get() else { return };
+    let (ok, bad) = tone::load_profiles(&tone::profiles_dir());
+    {
+        let mut sb = s.borrow_mut();
+        if sb.profiles == ok && sb.bad_profiles == bad {
+            return;
+        }
+        sb.profiles = ok;
+        sb.bad_profiles = bad;
+    }
+    crate::tone_ui::show();
+    changed(&s);
+}
+
+/// The profile's curve in the EQ graph (`None`: no profile is on); the white line is what both do together.
+pub fn show_correction(d: &Deck<'_>, db: Option<Vec<f64>>) {
+    let Some(s) = get() else { return };
+    let mut sb = s.borrow_mut();
+    if sb.eq.extra_db == db {
+        return;
+    }
+    sb.eq.extra_db = db;
+    eqm::show(d, &sb.eq);
+}
+
+/// The player hears a change that is not in the settings (a profile being edited).
+pub fn refresh() {
+    if let Some(s) = get() {
+        changed(&s);
+    }
+}
+
+/// The tone changed in the app.
+pub fn tone_changed(f: impl FnOnce(&mut tone::Tone)) {
+    if let Some(a) = crate::ui::app() {
+        f(&mut a.borrow_mut().cfg.tone);
+    }
+    crate::tone_ui::show();
+    if let Some(s) = get() {
+        changed(&s);
+    }
+}
+
 /// The sound reaches the player; settings are saved a moment later (not on every mouse move).
 fn changed(s: &Rc<RefCell<Sound>>) {
     let p = s.borrow().params();
@@ -140,6 +252,7 @@ fn changed(s: &Rc<RefCell<Sound>>) {
     t.start(slint::TimerMode::SingleShot, Duration::from_millis(500), move || {
         if let Some(s) = sw.upgrade() {
             save(&s);
+            crate::sound_file::publish();
         }
     });
     s.borrow_mut().save_timer = Some(t);
@@ -230,8 +343,7 @@ fn apply_eq_preset(s: &Rc<RefCell<Sound>>, i: usize) {
             sb.eq.compute();
             sb.eq.active_preset = Some(i);
         }
-        s.borrow().show_eq();
-        changed(&s);
+        eq_changed(&s);
         if k >= 1.0 {
             s.borrow_mut().eq_timer = None;
         }
@@ -244,6 +356,8 @@ fn apply_eq_preset(s: &Rc<RefCell<Sound>>, i: usize) {
 fn eq_changed(s: &Rc<RefCell<Sound>>) {
     s.borrow().show_eq();
     changed(s);
+    // the preamp follows the boosts
+    crate::tone_ui::show();
 }
 
 fn eq_presets_if_changed(s: &Rc<RefCell<Sound>>) {
@@ -268,10 +382,13 @@ pub fn spectrum_schedule() {
         let sb = s.borrow();
         let open = sb.ui.upgrade().is_some_and(|u| u.get_fs_open());
         let playing = crate::player::get().is_some_and(|p| p.try_borrow().map_or(true, |p| p.is_playing()));
-        open && (playing || sb.deck(|d| !d.get_eq_spectrum().is_empty()).unwrap_or(false))
+        open && !crate::visual::light() && (playing || sb.deck(|d| !d.get_eq_spectrum().is_empty()).unwrap_or(false))
     };
     if !run {
         s.borrow_mut().spec_timer = None;
+        if crate::visual::light() {
+            s.borrow().deck(|d| d.set_eq_spectrum("".into()));
+        }
         return;
     }
     if s.borrow().spec_timer.is_some() {
@@ -343,6 +460,11 @@ pub fn track_changed(path: &str, bpm: Option<f64>, rate: u32) {
             pb.params = p;
         }
     }
+    // the player is busy loading the track: the file and the panel follow in a moment
+    slint::Timer::single_shot(Duration::from_millis(300), || {
+        crate::sound_file::publish();
+        crate::tone_ui::show();
+    });
 }
 
 /// "Sound for all tracks" / "Only this track".
@@ -391,7 +513,14 @@ pub fn init(ui: &MainWindow) {
         save_timer: None,
         track_scope: None,
         rate: 44100.0,
+        profiles: Vec::new(),
+        bad_profiles: Vec::new(),
     }));
+    {
+        let (ok, bad) = tone::load_profiles(&tone::profiles_dir());
+        let mut sb = s.borrow_mut();
+        (sb.profiles, sb.bad_profiles) = (ok, bad);
+    }
     if let Some(g) = crate::ui::app().and_then(|a| a.borrow().cfg.sound.clone()) {
         s.borrow_mut().load(&g);
     }
@@ -410,6 +539,8 @@ pub fn init(ui: &MainWindow) {
         pb.borrow_mut().params = p;
     }
     wire(ui, &s);
+    crate::tone_ui::wire(ui);
+    crate::tone_ui::show();
 }
 
 fn wire(ui: &MainWindow, s: &Rc<RefCell<Sound>>) {
@@ -514,6 +645,7 @@ fn wire(ui: &MainWindow, s: &Rc<RefCell<Sound>>) {
             }
         }
         if let Some(i) = menu {
+            crate::tone_ui::menu_for_eq();
             let sb = s.borrow();
             sb.deck(|d| {
                 d.set_eq_menu_items(ModelRc::new(VecModel::from(eqm::menu_items(&sb.eq, i))));
@@ -551,6 +683,7 @@ fn wire(ui: &MainWindow, s: &Rc<RefCell<Sound>>) {
     }
     on!(on_eq_type_menu, |s, i, x, y| {
         let i = i.max(0) as usize;
+        crate::tone_ui::menu_for_eq();
         s.borrow_mut().eq.sel = i;
         let sb = s.borrow();
         sb.deck(|d| {
@@ -562,6 +695,9 @@ fn wire(ui: &MainWindow, s: &Rc<RefCell<Sound>>) {
         });
     });
     on!(on_eq_menu_pick, |s, item| {
+        if crate::tone_ui::menu_pick(item.max(0) as usize) {
+            return;
+        }
         {
             let mut sb = s.borrow_mut();
             let i = sb.eq.sel;

@@ -1,12 +1,12 @@
 # TVIMP
 
-A local music player for Windows with a quality-aware library: bit-perfect output, loudness and tempo analysis,
+A local music player for Windows and Linux with a quality-aware library: bit-perfect output, loudness and tempo analysis,
 a sound deck with an equalizer, gapless playback and crossfade, and a full-screen player with a visualizer.
 Written in Rust with [Slint](https://slint.dev).
 
 ## Install
 
-In PowerShell (no administrator rights needed):
+**Windows**, in PowerShell (no administrator rights needed):
 
 ```powershell
 irm https://raw.githubusercontent.com/TomasekValla/TVIMP/main/install/windows.ps1 | iex
@@ -14,10 +14,22 @@ irm https://raw.githubusercontent.com/TomasekValla/TVIMP/main/install/windows.ps
 
 The script downloads the newest release, checks its minisign signature, installs TVIMP into
 `%LOCALAPPDATA%\Programs\TVIMP` and adds it to the Start menu (and to Windows' Apps list for uninstalling).
-TVIMP then updates itself from Settings > About. Releases are also on the
-[releases page](https://github.com/TomasekValla/TVIMP/releases) (a portable zip, signatures next to the files).
+TVIMP then updates itself from Settings > About.
 
-TVIMP reads tags and covers with [ffmpeg](https://ffmpeg.org) when it is installed (`winget install Gyan.FFmpeg`);
+**Linux** (x86-64, no root needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TomasekValla/TVIMP/main/install/linux.sh | sh
+```
+
+It goes into `~/.local/lib/tvimp`, with an app menu entry and the command `tvimp`. Sound goes through ALSA: the system
+default (PipeWire, PulseAudio) in Normal output, the card itself in Bit-perfect.
+
+Releases are also on the
+[releases page](https://github.com/TomasekValla/TVIMP/releases) (portable archives, signatures next to the files).
+
+TVIMP reads tags and covers with [ffmpeg](https://ffmpeg.org) when it is installed (`winget install Gyan.FFmpeg`, or your
+distribution's package);
 without it, it still plays, with less detail.
 
 ## What it does
@@ -27,19 +39,25 @@ without it, it still plays, with less detail.
 - Output: bit-perfect (exclusive mode, the file's own samples) or normal (shared, with its own high-quality
   sample-rate converter), device picker, loudness normalization (EBU R128, per track or album).
 - Gapless playback and crossfade, a sound deck (tempo, pitch, reverb, width and more) and a parametric equalizer.
+- Headphone profiles: up to 32 parametric filters per pair of headphones, imported from JSON, Equalizer APO or AutoEq
+  text, with a preamp that makes room for boosts by itself.
+- Scripts and AI agents can control the sound through a JSON file or `TVIMP --sound` ([how](docs/SOUND-JSON.md)).
+- Experiments, off by default: levelling inside a track and a compressor.
 - Liked songs, playlists (plain M3U8), start radio from any track, smart shuffle.
-- Windows integration: media keys and the Windows media overlay, tray icon, mini player, Explorer menu,
-  "Open with", drag and drop, Discord status and Last.fm scrobbling (both optional).
+- At home on the desktop: media keys and the system's media controls (Windows overlay, MPRIS), tray icon, mini
+  player, a menu in Explorer and Dolphin, "Open with", drag and drop, Discord status and Last.fm scrobbling (both optional).
+- Light mode for slower computers and longer battery life (Settings > System), with a measurement that says what is slow.
 
 ## Build
 
-Rust stable on Windows:
+Rust stable. On Linux also the fontconfig headers (`libfontconfig1-dev`, `fontconfig-devel` or `fontconfig`).
 
-```powershell
+```
 cargo build --release
 ```
 
-The app is `target\release\TVIMP.exe`. `cargo test --release` runs the tests.
+The app is `target/release/TVIMP` (`.exe` on Windows); `sh install/linux.sh target/release/TVIMP` installs your own
+build on Linux. `cargo test --release` runs the tests.
 
 ## License
 

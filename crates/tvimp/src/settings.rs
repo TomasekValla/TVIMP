@@ -58,17 +58,18 @@ pub fn fill(ui: &MainWindow) {
     let roots: Vec<SharedString> = a.cfg.roots.iter().map(|r| SharedString::from(r.to_string_lossy().as_ref())).collect();
     ui.set_roots_list(ModelRc::new(VecModel::from(roots)));
     ui.set_capturing(CAPTURING.with(|c| c.borrow().clone()).unwrap_or_default().into());
+    // the loudness switches are off limits only in bit-perfect mode
+    ui.set_bit_perfect(a.cfg.bit_perfect);
     ui.set_still_cover(a.cfg.still_cover);
     ui.set_close_to_tray(a.cfg.close_to_tray);
     ui.set_autoplay(a.cfg.autoplay);
     ui.set_update_auto(a.cfg.update_check);
     ui.set_on_top(a.cfg.on_top);
-    #[cfg(windows)]
-    {
+        {
         ui.set_explorer_menu_on(crate::desktop::explorer_menu_on());
         ui.set_is_default_player(crate::desktop::is_default_player());
     }
-    ui.set_bg_vis(a.cfg.bg_visualizer);
+    crate::visual::show(ui, &a.cfg);
     ui.set_discord_on(a.cfg.discord);
     ui.set_discord_app_id(a.cfg.discord_app_id.clone().into());
     ui.set_discord_covers(a.cfg.discord_covers);
@@ -185,8 +186,7 @@ pub fn wire(ui: &MainWindow) {
             a.cfg.close_to_tray = v;
             a.cfg.save();
         }
-        #[cfg(windows)]
-        crate::desktop::set_tray(v);
+                crate::desktop::set_tray(v);
         if let Some(ui) = window() {
             ui.set_close_to_tray(v);
         }
@@ -220,31 +220,29 @@ pub fn wire(ui: &MainWindow) {
             a.cfg.save();
         }
         if let Some(ui) = window() {
-            #[cfg(windows)]
-            crate::desktop::set_on_top(&ui, v);
+                        crate::handover::set_on_top(&ui, v);
             ui.set_on_top(v);
         }
     });
-    #[cfg(windows)]
-    ui.on_sys_explorer_menu(|v| {
+        ui.on_sys_explorer_menu(|v| {
         let ok = crate::desktop::set_explorer_menu(v);
         if let Some(app) = crate::ui::app() {
             let a = app.borrow();
             a.toast(match (ok, v) {
-                (true, true) => "Explorer menu added (Windows 11: under Show more options)",
-                (true, false) => "Explorer menu removed",
-                (false, _) => "Windows refused the change",
+                (true, true) if cfg!(windows) => "Explorer menu added (Windows 11: under Show more options)",
+                (true, true) => "Added to Dolphin's menu",
+                (true, false) => "Menu removed",
+                (false, _) => "The system refused the change",
             });
         }
         if let Some(ui) = window() {
             ui.set_explorer_menu_on(crate::desktop::explorer_menu_on());
         }
     });
-    #[cfg(windows)]
-    ui.on_sys_make_default(|| {
+        ui.on_sys_make_default(|| {
         if !crate::desktop::make_default() {
             if let Some(app) = crate::ui::app() {
-                app.borrow().toast("Windows refused the registration");
+                app.borrow().toast("The system refused the registration");
             }
             return;
         }
@@ -263,6 +261,8 @@ pub fn wire(ui: &MainWindow) {
         });
         std::mem::forget(timer);
     });
+    ui.on_out_light(crate::visual::set_light);
+    ui.on_measure_smoothness(|| crate::perf::start(false));
     ui.on_out_still_cover(|v| {
         if let Some(app) = crate::ui::app() {
             let mut a = app.borrow_mut();

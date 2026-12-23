@@ -41,8 +41,7 @@ fn make() -> Option<MiniPlayer> {
     m.on_love(crate::player::toggle_love);
     m.on_open_main(|| {
         close();
-        #[cfg(windows)]
-        crate::desktop::show_window();
+        crate::handover::show_window();
     });
     m.on_close(close);
     m.window().on_close_requested(|| {

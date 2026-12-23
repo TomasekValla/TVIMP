@@ -405,6 +405,11 @@ impl Playback {
                 }
             });
         }
+        // their loudness, also while the full screen keeps the analysis waiting
+        let next = self.upcoming().and_then(|p| self.order.get(p)).and_then(|q| self.queue.get(*q)).copied();
+        if let Some(app) = crate::ui::app() {
+            app.borrow().scanner.need(&[Some(t), next].into_iter().flatten().collect::<Vec<_>>());
+        }
         crate::lyrics::track_changed(&tr.path);
         ui.set_np_loved(crate::stats::loved(&tr.path));
         if let Some(app) = crate::ui::app() {
@@ -1020,6 +1025,8 @@ impl Playback {
             show_volume_knob(&ui, v);
         }
         cfg_mut(|c| c.volume = v);
+        #[cfg(target_os = "linux")]
+        crate::media::volume(v);
         // Bit-perfect on a device with a hardware volume: the device turns down, the samples stay untouched
         crate::output::set_hw_volume(v);
         self.apply_dsp();
@@ -1055,10 +1062,16 @@ impl Playback {
             }
             return p;
         }
+        self.normal_params()
+    }
+
+    /// The same as Normal output has it, also while the output is Bit-perfect (what the cards show).
+    pub fn normal_params(&self) -> Params {
         let mut p = self.params.clone();
         let vol = cfg(|c| c.volume).unwrap_or(1.0);
         p.volume = (p.volume * vol).clamp(0.0, 200.0);
         p.norm_db = if cfg(|c| c.normalize).unwrap_or(true) { self.norm_db } else { 0.0 };
+        crate::sound::fill_tone(&mut p, self.current.and_then(track).and_then(|t| t.lufs).map(|l| l as f64));
         p
     }
 
@@ -1100,6 +1113,11 @@ impl Playback {
             }
         }
         crate::lyrics::tick(p);
+        if ui.get_fs_open() {
+            if let Some(e) = &self.engine {
+                crate::tone_ui::meters(e.take_meters());
+            }
+        }
         if self.xf.is_some() {
             if self.show_xf(&ui, p, d) {
                 let playing = self.engine.as_ref().is_some_and(Player::is_playing);
@@ -1252,7 +1270,10 @@ impl Playback {
         if !bp {
             // Normal mode is meant to go through the system mixer: say so plainly, no warning colour; effects that
             // change the sound are named (a Pitch knob turned by accident made everything sound grainy, unseen)
-            let fx = effects_on(&self.params);
+            let mut eff = self.effective_params();
+            // the deck's own boost, not the volume slider
+            eff.volume = self.params.volume;
+            let fx = effects_on(&eff);
             if fx.is_empty() {
                 ui.set_fidelity(0);
                 ui.set_chip_text("Normal".into());
@@ -1281,7 +1302,7 @@ impl Playback {
 
 fn mode_name(m: ShareMode) -> &'static str {
     match m {
-        ShareMode::Exclusive => "WASAPI exclusive",
+        ShareMode::Exclusive => if cfg!(windows) { "WASAPI exclusive" } else { "ALSA exclusive" },
         ShareMode::Shared => "shared",
     }
 }
@@ -1316,6 +1337,18 @@ fn effects_on(p: &tvimp_audio::dsp::Params) -> Vec<String> {
     if !p.eq_bypass && p.eq.iter().any(|b| b.gain.abs() > 0.01) {
         v.push("EQ".into());
     }
+    if p.correction.iter().any(|b| b.on) {
+        v.push("Headphone profile".into());
+    }
+    if p.preamp_db.abs() > 0.001 {
+        v.push(format!("Preamp {:+.1} dB", p.preamp_db));
+    }
+    if p.leveler.on {
+        v.push("Leveler".into());
+    }
+    if p.compressor.on {
+        v.push("Compressor".into());
+    }
     v
 }
 
@@ -1323,7 +1356,9 @@ fn update_output_idle(pb: &Playback) {
     let Some(ui) = pb.ui() else { return };
     ui.set_fidelity(0);
     let bp = crate::output::bit_perfect();
-    let dev = crate::output::current_device().map(|d| d.name).unwrap_or_else(|| "System default".into());
+    // Linux: Normal mode always plays to the system's default output, whatever card is first in the list
+    let dev = if cfg!(target_os = "linux") && !bp { None } else { crate::output::current_device() };
+    let dev = dev.map(|d| d.name).unwrap_or_else(|| "System default".into());
     ui.set_output_text(format!("{} \u{00b7} {dev}", if bp { "Bit-perfect" } else { "Normal" }).into());
     ui.set_output_detail("".into());
     ui.set_chip_text(if bp { "Bit-perfect".into() } else { "Normal".into() });
@@ -1485,13 +1520,34 @@ pub fn remap() {
     drop(lib);
     if let Some(app) = crate::ui::app() {
         if let Ok(mut a) = app.try_borrow_mut() {
-            a.playing = None;
+            // the pages were just made with the old number: its mark goes, the new number gets it
+            if a.playing == cur_t {
+                a.playing = None;
+            }
             a.set_playing(cur_t);
         }
     }
     if let Some(pb) = get() {
         pb.borrow_mut().refresh_queue();
     }
+}
+
+/// The tags of the playing track were read after it had started (a file from outside the library): the player bar, the
+/// panel, the queue and the tray's tooltip show them instead of the file name. The position stays.
+pub fn tags_read(t: usize) {
+    let Some(pb) = get() else { return };
+    let Ok(mut p) = pb.try_borrow_mut() else { return };
+    if p.current != Some(t) || p.xf.is_some() {
+        return;
+    }
+    let (Some(tr), Some(ui)) = (track(t), p.ui()) else { return };
+    let (elapsed, position) = (ui.get_elapsed(), ui.get_position());
+    p.show_track(t, &tr);
+    ui.set_elapsed(elapsed);
+    ui.set_position(position);
+    p.refresh_queue();
+    let (title, artist) = (tr.display_title(), tr.display_artist());
+    crate::desktop::now_playing(Some(if artist.is_empty() { title } else { format!("{title} - {artist}") }), p.is_playing());
 }
 
 /// A file was renamed or moved by the user: the queue keeps it.

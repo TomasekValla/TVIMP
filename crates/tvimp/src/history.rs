@@ -87,6 +87,8 @@ pub fn tz_minutes() -> i32 {
         let bias = tzi.Bias + if id == 2 { tzi.DaylightBias } else { tzi.StandardBias };
         return -bias;
     }
+    #[cfg(target_os = "linux")]
+    return crate::sys::tz_minutes();
     #[allow(unreachable_code)]
     0
 }

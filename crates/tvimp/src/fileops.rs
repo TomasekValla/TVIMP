@@ -97,16 +97,16 @@ pub fn recycle(app: &Rc<RefCell<App>>, paths: Vec<PathBuf>) {
     };
     let weak = Rc::downgrade(app);
     crate::dialogs::confirm(
-        "Move to Recycle Bin?",
-        &format!("{what} to the Recycle Bin. You can restore them from there."),
-        "Move to Recycle Bin",
+        &format!("Move to {}?", crate::sys::BIN),
+        &format!("{what} to the {}. You can restore them from there.", crate::sys::BIN),
+        &format!("Move to {}", crate::sys::BIN),
         true,
         move || {
             let Some(app) = weak.upgrade() else { return };
             let errors: Vec<String> = paths.iter().filter_map(|p| to_recycle_bin(p).err()).collect();
             rescan(&app);
             if errors.is_empty() {
-                app.borrow().toast("Moved to the Recycle Bin");
+                app.borrow().toast(&format!("Moved to the {}", crate::sys::BIN));
             } else {
                 app.borrow().toast(&format!("Could not delete {} of them: {}", errors.len(), errors[0]));
             }
@@ -138,6 +138,5 @@ fn to_recycle_bin(path: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn to_recycle_bin(path: &Path) -> Result<(), String> {
-    let _ = path;
-    Err("the Recycle Bin is only supported on Windows for now".into())
+    crate::desktop::trash(path)
 }

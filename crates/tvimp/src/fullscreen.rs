@@ -1,6 +1,7 @@
 //! The full-screen player (mockup layout, naTiVeFS content) and both visualizers: the naTiVeFS particle field
 //! behind the full-screen player, and the same field small, soft and dark behind the library ("background
-//! visualizer"). One frame timer drives them; it runs only while something visible moves.
+//! visualizer"). One frame timer drives them, and a thread of their own draws them; both run only while something
+//! visible moves.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -13,15 +14,9 @@ use tvimp_audio::vis::{Analysis, Field};
 use crate::{Deck, MainWindow};
 
 struct Vis {
-    analysis: Option<Analysis>,
-    field: Option<Field>,
-    bg_field: Option<Field>,
-    bufs: [Option<SharedPixelBuffer<Rgba8Pixel>>; 2],
-    bg_buf: Option<SharedPixelBuffer<Rgba8Pixel>>,
-    /// Counts background frames (the dither pattern changes with it).
-    bg_tick: u32,
-    next: usize,
     last: Option<Instant>,
+    /// Time not drawn yet (the thread was still busy with the frame before).
+    owed: f32,
     timer: Option<slint::Timer>,
     angle: f32,
     /// The shown pulse (smoothed) and how far it has eased in since playback started (0..1).
@@ -33,14 +28,8 @@ struct Vis {
 
 thread_local! {
     static VIS: RefCell<Vis> = const { RefCell::new(Vis {
-        analysis: None,
-        field: None,
-        bg_field: None,
-        bufs: [None, None],
-        bg_buf: None,
-        bg_tick: 0,
-        next: 0,
         last: None,
+        owed: 0.0,
         timer: None,
         angle: 0.0,
         pulse: 1.0,
@@ -112,9 +101,6 @@ pub fn toggle(sound: bool) {
 pub fn track_changed(rate: u32, bpm: Option<f64>) {
     VIS.with(|v| {
         let mut v = v.borrow_mut();
-        if v.rate != rate {
-            v.analysis = None;
-        }
         v.rate = rate;
         v.bpm = bpm;
     });
@@ -184,10 +170,11 @@ pub fn schedule() {
     let playing = crate::player::get().is_some_and(|p| p.try_borrow().map_or(true, |p| p.is_playing()));
     let fs = ui.get_fs_open();
     let bg = ui.get_bg_vis() && !fs;
-    let settled = VIS.with(|v| v.borrow().analysis.as_ref().is_none_or(Analysis::settled));
-    let bg_settled = BG_SETTLED.load(Ordering::Acquire) && !FORCE_BG.load(Ordering::Acquire);
-    let run = (fs && (playing || !settled || (ui.global::<Deck>().get_vis_on() && VIS.with(|v| v.borrow().field.is_none()))))
-        || (bg && (playing || !bg_settled));
+    let settled = SETTLED.load(Ordering::Acquire);
+    let force = FORCE.load(Ordering::Acquire);
+    let first = ui.global::<Deck>().get_vis_on() && !DRAWN.load(Ordering::Acquire);
+    let run = !crate::visual::light() && ((fs && (playing || force || !settled || first)) || (bg && (playing || force || !settled)));
+    give_way(&ui, run && fs);
     VIS.with(|v| {
         let mut v = v.borrow_mut();
         if !run {
@@ -202,15 +189,31 @@ pub fn schedule() {
         t.start(slint::TimerMode::Repeated, Duration::from_millis(16), frame);
         v.timer = Some(t);
         // the frames start again after a pause in drawing: no fake drop from a stale loudness memory
-        if let Some(a) = v.analysis.as_mut() {
-            a.rest();
-        }
-        BG_REST.store(true, Ordering::Release);
+        REST.store(true, Ordering::Release);
     });
 }
 
-/// One frame of the background visualizer for its thread: the sound since the last one and the picture's size.
-struct BgJob {
+/// The library's analysis waits while the full screen moves (and can be seen).
+fn give_way(ui: &MainWindow, moving: bool) {
+    use slint::winit_030::WinitWindowAccessor;
+    let seen = || ui.window().is_visible() && !ui.window().with_winit_window(|w| w.is_minimized()).flatten().unwrap_or(false);
+    crate::library::scanner::GIVE_WAY.store(moving && seen(), Ordering::Release);
+}
+
+/// What the thread draws.
+#[derive(Clone, Copy, PartialEq)]
+enum Picture {
+    /// The small soft field behind the library.
+    Background,
+    /// The sharp one behind the full-screen player.
+    Full,
+    /// Only the sound is analysed (the disc's pulse).
+    None,
+}
+
+/// One frame of a visualizer for its thread: the sound since the last one and the picture's size.
+struct Job {
+    picture: Picture,
     samples: Option<Vec<f32>>,
     dt: f32,
     bpm: Option<f64>,
@@ -221,83 +224,140 @@ struct BgJob {
     rate: u32,
 }
 
-/// The background thread is drawing a frame (a new one is only sent when it is done: never a queue of old ones).
-static BG_BUSY: AtomicBool = AtomicBool::new(false);
+/// The thread is drawing a frame (a new one is only sent when it is done: never a queue of old ones).
+static BUSY: AtomicBool = AtomicBool::new(false);
 /// Its sound analysis has calmed down (nothing left moving after the music stopped).
-static BG_SETTLED: AtomicBool = AtomicBool::new(true);
+static SETTLED: AtomicBool = AtomicBool::new(true);
 /// The frames start again after a pause: the analysis forgets its loudness memory.
-static BG_REST: AtomicBool = AtomicBool::new(false);
-/// The benchmark runs the background visualizer without music (`TVIMP_SNAP_BGVIS`).
-pub static FORCE_BG: AtomicBool = AtomicBool::new(false);
+static REST: AtomicBool = AtomicBool::new(false);
+/// The full screen has had a picture (opened while paused, it still gets one).
+static DRAWN: AtomicBool = AtomicBool::new(false);
+/// The benchmarks move the visualizers and the disc without music.
+pub static FORCE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static BG_TX: RefCell<Option<std::sync::mpsc::Sender<BgJob>>> = const { RefCell::new(None) };
+    static TX: RefCell<Option<std::sync::mpsc::Sender<Job>>> = const { RefCell::new(None) };
 }
 
-/// Hands a frame to the background visualizer's thread. The field, its blur and the sound analysis took several
-/// milliseconds of the UI thread every 16 ms: scrolling the library behind it stuttered.
-fn bg_send(job: BgJob) {
-    if BG_BUSY.swap(true, Ordering::AcqRel) {
-        return;
+/// Hands a frame to the visualizers' thread, false when it is still busy. The fields, the blur and the sound analysis
+/// took several milliseconds of the UI thread every 16 ms: scrolling stuttered.
+fn send(job: Job) -> bool {
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return false;
     }
-    let sent = BG_TX.with(|t| {
+    let sent = TX.with(|t| {
         let mut t = t.borrow_mut();
         let tx = t.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<BgJob>();
-            let _ = std::thread::Builder::new().name("bg-visualizer".into()).spawn(move || bg_worker(rx));
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            let _ = std::thread::Builder::new().name("visualizer".into()).spawn(move || worker(rx));
             tx
         });
         tx.send(job).is_ok()
     });
     if !sent {
-        BG_BUSY.store(false, Ordering::Release);
+        BUSY.store(false, Ordering::Release);
+    }
+    sent
+}
+
+/// Three pictures in turn: the one on screen is never drawn into.
+#[derive(Default)]
+struct Pictures {
+    bufs: [Option<SharedPixelBuffer<Rgba8Pixel>>; 3],
+    next: usize,
+}
+
+impl Pictures {
+    fn draw(&mut self, w: usize, h: usize, f: impl FnOnce(&mut [u8])) -> SharedPixelBuffer<Rgba8Pixel> {
+        let b = &mut self.bufs[self.next];
+        self.next = (self.next + 1) % 3;
+        if b.as_ref().is_none_or(|b| b.width() != w as u32 || b.height() != h as u32) {
+            *b = Some(SharedPixelBuffer::new(w as u32, h as u32));
+        }
+        let b = b.as_mut().unwrap();
+        f(b.make_mut_bytes());
+        b.clone()
     }
 }
 
-fn bg_worker(rx: std::sync::mpsc::Receiver<BgJob>) {
+fn worker(rx: std::sync::mpsc::Receiver<Job>) {
     crate::sys::below_normal_thread();
     let mut analysis: Option<(u32, Analysis)> = None;
-    let mut field: Option<Field> = None;
-    let mut bufs: [Option<SharedPixelBuffer<Rgba8Pixel>>; 3] = [None, None, None];
-    let mut next = 0usize;
+    let (mut soft, mut full): (Option<Field>, Option<Field>) = (None, None);
+    let mut pictures = Pictures::default();
     let mut tick = 0u32;
+    let mut last = Picture::None;
     while let Ok(job) = rx.recv() {
-        let (bw, bh) = (job.w, job.h);
+        let (w, h) = (job.w, job.h);
         if analysis.as_ref().is_none_or(|(r, _)| *r != job.rate) {
             analysis = Some((job.rate, Analysis::new(job.rate)));
         }
         let Some((_, a)) = analysis.as_mut() else { continue };
-        if BG_REST.swap(false, Ordering::AcqRel) {
+        if REST.swap(false, Ordering::AcqRel) {
             a.rest();
         }
         a.update(job.samples.as_deref(), job.dt, job.bpm, job.tempo);
-        BG_SETTLED.store(a.settled(), Ordering::Release);
-        // the background field: drawn at a fifth of the size, then truly blurred (a near-Gaussian, in floating
-        // point, dithered back to 8 bit) so the stretched picture is smooth instead of blocky and banded
-        let s = job.scale / 5.0;
-        if field.as_ref().is_none_or(|f| f.width != bw || f.height != bh) {
-            field = Some(Field::new_filled(bw, bh, s, bw as f32 / s * 0.5, bh as f32 / s * 0.45));
+        SETTLED.store(a.settled(), Ordering::Release);
+        if job.picture != last {
+            // the other field's pictures have another size: their memory goes
+            pictures = Pictures::default();
+            last = job.picture;
         }
-        // three pictures in turn: the one on screen is never drawn into
-        let i = next;
-        next = (next + 1) % 3;
-        if bufs[i].as_ref().is_none_or(|b| b.width() != bw as u32 || b.height() != bh as u32) {
-            bufs[i] = Some(SharedPixelBuffer::new(bw as u32, bh as u32));
-        }
-        let (Some(f), Some(buf)) = (field.as_mut(), bufs[i].as_mut()) else { continue };
-        f.draw(buf.make_mut_bytes(), a, job.dt, s, None);
-        tick = tick.wrapping_add(1);
-        soften(buf.make_mut_bytes(), bw, bh, ((4.0 * job.scale) as usize).clamp(2, 8), tick);
-        let out = buf.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            BG_BUSY.store(false, Ordering::Release);
-            if let Some(ui) = window() {
-                if ui.get_bg_vis() && !ui.get_fs_open() {
-                    ui.set_bg_frame(Image::from_rgba8_premultiplied(out));
+        let out = match job.picture {
+            Picture::None => None,
+            Picture::Background => {
+                // drawn at a fifth of the size, then truly blurred (a near-Gaussian, in floating point, dithered back
+                // to 8 bit) so the stretched picture is smooth instead of blocky and banded
+                let s = job.scale / 5.0;
+                if soft.as_ref().is_none_or(|f| f.width != w || f.height != h) {
+                    soft = Some(Field::new_filled(w, h, s, w as f32 / s * 0.5, h as f32 / s * 0.45));
                 }
+                let Some(f) = soft.as_mut() else { continue };
+                tick = tick.wrapping_add(1);
+                Some(pictures.draw(w, h, |px| {
+                    f.draw(px, a, job.dt, s, None);
+                    soften(px, w, h, ((4.0 * job.scale) as usize).clamp(2, 8), tick);
+                }))
+            }
+            Picture::Full => {
+                if full.as_ref().is_none_or(|f| f.width != w || f.height != h) {
+                    // centred on the disc (left half, a bit above the middle)
+                    let (lw, lh) = (w as f32 / job.scale, h as f32 / job.scale);
+                    let mut f = Field::new(w, h, job.scale, lw * 0.27, lh * 0.42);
+                    if let Some(old) = &full {
+                        f.carry_from(old);
+                    }
+                    full = Some(f);
+                }
+                let Some(f) = full.as_mut() else { continue };
+                let t0 = Instant::now();
+                let out = pictures.draw(w, h, |px| f.draw(px, a, job.dt, job.scale, None));
+                prof("full screen field", t0);
+                Some(out)
+            }
+        };
+        let (picture, disc) = (job.picture, a.disc_scale());
+        let _ = slint::invoke_from_event_loop(move || {
+            BUSY.store(false, Ordering::Release);
+            let Some(ui) = window() else { return };
+            DISC.set(disc);
+            let Some(out) = out else { return };
+            let fs = ui.get_fs_open();
+            if picture == Picture::Full {
+                DRAWN.store(true, Ordering::Release);
+                if fs {
+                    ui.global::<Deck>().set_vis_frame(Image::from_rgba8_premultiplied(out));
+                }
+            } else if ui.get_bg_vis() && !fs {
+                ui.set_bg_frame(Image::from_rgba8_premultiplied(out));
             }
         });
     }
+}
+
+thread_local! {
+    /// How far the disc swells with the music right now.
+    static DISC: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
 thread_local! {
@@ -350,19 +410,38 @@ fn soften(px: &mut [u8], w: usize, h: usize, r: usize, tick: u32) {
     });
 }
 
-/// One box blur of radius `r` along rows (`horizontal`) or columns, `src` -> `dst`, edges clamped.
+/// One box blur of radius `r` along rows (`horizontal`) or columns, `src` -> `dst`, edges clamped. A running sum per
+/// channel; the columns are summed a whole row at a time, so memory is read in order.
 fn blur_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (len, lines) = if horizontal { (w, h) } else { (h, w) };
-    let at = |line: usize, i: usize| if horizontal { (line * w + i) * 4 } else { (i * w + line) * 4 };
     let inv = 1.0 / (2 * r + 1) as f32;
-    for line in 0..lines {
-        for c in 0..4 {
-            let get = |i: isize| src[at(line, i.clamp(0, len as isize - 1) as usize) + c];
-            let mut sum: f32 = (-(r as isize)..=r as isize).map(get).sum();
-            for i in 0..len {
-                dst[at(line, i) + c] = sum * inv;
-                sum += get(i as isize + r as isize + 1) - get(i as isize - r as isize);
+    let row = |y: usize| &src[y * w * 4..(y + 1) * w * 4];
+    if horizontal {
+        for y in 0..h {
+            let (from, to) = (row(y).as_chunks::<4>().0, dst[y * w * 4..(y + 1) * w * 4].as_chunks_mut::<4>().0);
+            let mut sum = [0.0f32; 4];
+            for i in -(r as isize)..=r as isize {
+                let p = from[i.clamp(0, w as isize - 1) as usize];
+                (0..4).for_each(|c| sum[c] += p[c]);
             }
+            for x in 0..w {
+                let (add, sub) = (from[(x + r + 1).min(w - 1)], from[x.saturating_sub(r)]);
+                for c in 0..4 {
+                    to[x][c] = sum[c] * inv;
+                    sum[c] += add[c] - sub[c];
+                }
+            }
+        }
+        return;
+    }
+    let mut sum = vec![0.0f32; w * 4];
+    for i in -(r as isize)..=r as isize {
+        sum.iter_mut().zip(row(i.clamp(0, h as isize - 1) as usize)).for_each(|(s, v)| *s += v);
+    }
+    for y in 0..h {
+        let (add, sub) = (row((y + r + 1).min(h - 1)), row(y.saturating_sub(r)));
+        for (((s, d), a), b) in sum.iter_mut().zip(&mut dst[y * w * 4..(y + 1) * w * 4]).zip(add).zip(sub) {
+            *d = *s * inv;
+            *s += a - b;
         }
     }
 }
@@ -372,6 +451,7 @@ fn frame() {
     let deck = ui.global::<Deck>();
     let fs = ui.get_fs_open();
     let bg = ui.get_bg_vis() && !fs;
+    let force = FORCE.load(Ordering::Acquire);
     let samples = crate::player::get().and_then(|p| p.try_borrow().ok().and_then(|p| p.scope(16384)));
     let playing = samples.is_some();
     let still = crate::ui::app().is_some_and(|a| a.borrow().cfg.still_cover);
@@ -381,57 +461,46 @@ fn frame() {
         let now = Instant::now();
         let dt = v.last.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.05));
         v.last = Some(now);
-        let rate = v.rate;
         let tempo = crate::sound::get().map_or(1.0, |s| s.borrow().rack.values[2] as f32);
         let scale = ui.window().scale_factor();
         let size = ui.window().size();
         let (pw, ph) = (size.width as usize, size.height as usize);
-        if bg && pw > 0 {
-            bg_send(BgJob { samples: samples.clone(), dt, bpm: v.bpm, tempo, w: (pw / 5).max(2), h: (ph / 5).max(2), scale, rate });
+        let sees = fs && deck.get_vis_on();
+        if pw > 0 && ph > 0 && (fs || bg) {
+            let (picture, w, h) = if sees {
+                (Picture::Full, pw, ph)
+            } else if bg {
+                (Picture::Background, (pw / 5).max(2), (ph / 5).max(2))
+            } else {
+                (Picture::None, 0, 0)
+            };
+            v.owed = (v.owed + dt).min(0.05);
+            if send(Job { picture, samples, dt: v.owed, bpm: v.bpm, tempo, w, h, scale, rate: v.rate }) {
+                v.owed = 0.0;
+            }
         }
+        let going = playing || force || !SETTLED.load(Ordering::Acquire);
         if !fs {
-            return bg && (playing || !BG_SETTLED.load(Ordering::Acquire) || FORCE_BG.load(Ordering::Acquire));
+            return bg && going;
         }
-        let a = v.analysis.get_or_insert_with(|| Analysis::new(rate));
-        a.update(samples.as_deref(), dt, v.bpm, tempo);
         // the disc turns while playing (7 s a turn at normal speed, faster or slower with the tempo) and pulses on
         // the bass; the pulse eases in over the first second and a half of playback and is smoothed, so a start or a
         // loud first beat does not throw the disc
-        if playing && !still {
+        if (playing || force) && !still {
             v.angle = (v.angle + dt * 360.0 / 7.0 * tempo.max(0.1)) % 360.0;
             v.pulse_in = (v.pulse_in + dt / 1.5).min(1.0);
         } else if !playing {
             v.pulse_in = 0.0;
         }
         let ease = v.pulse_in * v.pulse_in * (3.0 - 2.0 * v.pulse_in);
-        let target = if still { 1.0 } else { 1.0 + (a.disc_scale() - 1.0) * ease };
+        let target = if still { 1.0 } else { 1.0 + (DISC.get() - 1.0) * ease };
         v.pulse += (target - v.pulse) * (1.0 - (-dt / 0.06).exp());
         deck.set_disc_angle(v.angle);
         deck.set_disc_scale(v.pulse);
-        if fs && deck.get_vis_on() && pw > 0 && ph > 0 {
-            if v.field.as_ref().is_none_or(|f| f.width != pw || f.height != ph) {
-                // centred on the disc (left half, a bit above the middle)
-                let (lw, lh) = (pw as f32 / scale, ph as f32 / scale);
-                let mut f = Field::new(pw, ph, scale, lw * 0.27, lh * 0.42);
-                if let Some(old) = &v.field {
-                    f.carry_from(old);
-                }
-                v.field = Some(f);
-            }
-            let i = v.next;
-            v.next = 1 - i;
-            if v.bufs[i].as_ref().is_none_or(|b| b.width() != pw as u32 || b.height() != ph as u32) {
-                v.bufs[i] = Some(SharedPixelBuffer::new(pw as u32, ph as u32));
-            }
-            if let (Some(f), Some(buf), Some(a)) = (v.field.as_mut(), v.bufs[i].as_mut(), v.analysis.as_ref()) {
-                let t0 = Instant::now();
-                f.draw(buf.make_mut_bytes(), a, dt, scale, None);
-                deck.set_vis_frame(Image::from_rgba8_premultiplied(buf.clone()));
-                prof("full screen field", t0);
-            }
-        }
-        playing || !v.analysis.as_ref().is_none_or(Analysis::settled)
+        going || (sees && !DRAWN.load(Ordering::Acquire))
     });
+    let keep = keep && !crate::visual::light();
+    give_way(&ui, keep && fs);
     if !keep {
         VIS.with(|v| {
             let mut v = v.borrow_mut();
@@ -457,6 +526,9 @@ pub fn wire(ui: &MainWindow) {
     });
     let d = ui.global::<Deck>();
     d.on_toggle_vis(|| {
+        if crate::visual::refuse() {
+            return;
+        }
         if let Some(ui) = window() {
             let d = ui.global::<Deck>();
             d.set_vis_on(!d.get_vis_on());
@@ -468,7 +540,24 @@ pub fn wire(ui: &MainWindow) {
 
 #[cfg(test)]
 mod soften_tests {
-    use super::soften;
+    use super::{blur_pass, soften};
+
+    /// Each value of a blurred picture is the plain average of its neighbours.
+    #[test]
+    fn the_running_sums_are_the_average() {
+        let (w, h, r) = (23usize, 9usize, 5isize);
+        let src: Vec<f32> = (0..w * h * 4).map(|i| (i * 7919 % 256) as f32).collect();
+        for horizontal in [true, false] {
+            let mut dst = vec![0.0; src.len()];
+            blur_pass(&src, &mut dst, w, h, r as usize, horizontal);
+            for (i, d) in dst.iter().enumerate() {
+                let (c, x, y) = (i % 4, (i / 4 % w) as isize, (i / 4 / w) as isize);
+                let at = |k: isize| if horizontal { ((x + k).clamp(0, w as isize - 1), y) } else { (x, (y + k).clamp(0, h as isize - 1)) };
+                let mean = (-r..=r).map(|k| { let (x, y) = at(k); src[(y as usize * w + x as usize) * 4 + c] }).sum::<f32>() / (2 * r + 1) as f32;
+                assert!((d - mean).abs() < 0.01, "{d} instead of {mean}");
+            }
+        }
+    }
 
     /// A hard edge becomes a soft ramp: no value jumps by more than a few steps between neighbours.
     #[test]

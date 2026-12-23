@@ -2,7 +2,7 @@
 //! download of the new exe with its minisign signature, and the swap: the running exe is renamed aside (Windows
 //! allows that), the new one takes its name and starts, this one ends. The signature is checked against the key
 //! below before anything is written; its signed comment must name the file and a newer version (no downgrade to an
-//! older signed build). HTTP goes through Windows' own curl.exe, like the Last.fm calls.
+//! older signed build). HTTP goes through the system's curl, like the Last.fm calls.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ pub const REPO: &str = "TomasekValla/TVIMP";
 /// From `minisign.pub` (the line starting with `RW`); the secret key signs the releases (see release.yml).
 pub const PUBLIC_KEY: &str = "RWT4CFhKLjKvCm0D9JuFGhocziSmUN+Gwpf2vnhPW/LVt2Ky/6yZp06Y";
 /// The release file the updater installs.
-pub const ASSET: &str = "TVIMP-windows-x64.exe";
+pub const ASSET: &str = if cfg!(windows) { "TVIMP-windows-x64.exe" } else { "TVIMP-linux-x64" };
 
 #[derive(Debug, Deserialize)]
 struct GhRelease {
@@ -146,6 +146,11 @@ pub fn install(r: &Release) -> Result<PathBuf, String> {
     // the new exe is written next to the old one first (same drive: the renames below cannot fail half-way)
     let new = dir.join(format!("{}.new", exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     std::fs::write(&new, &data).map_err(|e| format!("cannot write into {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
     let old = old_path(&exe);
     let _ = std::fs::remove_file(&old);
     std::fs::rename(&exe, &old).map_err(|e| {
@@ -187,14 +192,23 @@ pub fn wait_for_previous(args: &[String]) {
     }
 }
 
+#[cfg(not(windows))]
+pub fn wait_for_previous(args: &[String]) {
+    let Some(pid) = args.iter().position(|a| a == "--after-update").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) else {
+        return;
+    };
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while proc.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Starts the new exe and ends this TVIMP (its settings and queue are saved on the way out).
 pub fn restart(exe: &Path) {
     let me = std::process::id().to_string();
     if std::process::Command::new(exe).args(["--after-update", &me]).spawn().is_ok() {
-        #[cfg(windows)]
-        crate::desktop::quit();
-        #[cfg(not(windows))]
-        let _ = slint::quit_event_loop();
+        crate::handover::quit();
     }
 }
 
@@ -297,7 +311,8 @@ mod tests {
         assert!(check_comment(&format!("file:{ASSET}.bak version:v1.2.0"), &v("1.2.0"), &v("1.1.0")).is_err());
     }
 
-    /// A real minisign signature (a throwaway test key, not the release key) over a small file.
+    /// A real minisign signature (a throwaway test key, not the release key) over a small file (named as on Windows).
+    #[cfg(windows)]
     #[test]
     fn checks_a_real_signature() {
         let key = "RWRNnqtBOBjPsAyOKreLOKChkiK6HmErCTM3Fb4LG6sEYvaK1fKQHH4I";

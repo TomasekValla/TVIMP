@@ -311,7 +311,8 @@ export component TrackRow inherits Rectangle {
     // drawn once into a picture that scrolling only moves (redrawn when the row itself changes): drawing ~25 rows
     // from scratch each frame kept the list far below 240 Hz
     // (the hovered row draws live: its fading badge edges came out as a white line inside the cached picture)
-    cache-rendering-hint: !Bench.has(256) && !root.hover;
+    // (a slot without a row, idx 1 << 24, keeps no picture: it was an empty one, still shown once the slot got a row)
+    cache-rendering-hint: !Bench.has(256) && !root.hover && root.idx < 16777216;
     in property <TrackItem> t;
     in property <image> cover;
     in property <bool> has-cover;

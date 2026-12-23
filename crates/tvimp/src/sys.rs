@@ -5,6 +5,41 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// What the system calls the place deleted files go to, and "show me the folder".
+pub const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+pub const SHOW_FOLDER: &str = if cfg!(windows) { "Open in Explorer" } else { "Open in the file manager" };
+
+/// Linux gives every thread its own nice value: 0 as usual, 19 only what nobody else wants.
+#[cfg(target_os = "linux")]
+fn nice(n: i32) {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, n);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn local_time() -> libc::tm {
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let t = libc::time(std::ptr::null_mut());
+        libc::localtime_r(&t, &mut tm);
+        tm
+    }
+}
+
+/// Minutes east of UTC, now.
+#[cfg(target_os = "linux")]
+pub fn tz_minutes() -> i32 {
+    (local_time().tm_gmtoff / 60) as i32
+}
+
+/// Now, as the trash writes it: 2026-01-31T18:05:00 (local time).
+#[cfg(target_os = "linux")]
+pub fn local_stamp() -> String {
+    let t = local_time();
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+}
+
 /// Lowers the calling thread to background priority (Windows: also low I/O priority), so library analysis only uses
 /// what nobody else wants.
 pub fn background_thread() {
@@ -13,6 +48,8 @@ pub fn background_thread() {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
     }
+    #[cfg(target_os = "linux")]
+    nice(19);
 }
 
 /// Lowers the calling thread one step below normal: helpers of the UI (cover decoding, the visualizer) never take
@@ -23,6 +60,8 @@ pub fn below_normal_thread() {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
+    #[cfg(target_os = "linux")]
+    nice(5);
 }
 
 /// Number of analysis workers: about 80 % of the logical cores, never all of them (unless there is only one).

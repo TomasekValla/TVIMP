@@ -5,8 +5,7 @@
 //! A hidden window on its own thread receives the files other TVIMP processes hand over (WM_COPYDATA) and the tray
 //! icon's clicks; whatever touches the player or the window is sent to the UI thread.
 
-use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -32,45 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
-use slint::ComponentHandle;
-
-use crate::MainWindow;
-
-/// What a TVIMP started with files asks for: play them, or add them to the queue.
-pub struct Request {
-    pub queue: bool,
-    pub paths: Vec<PathBuf>,
-}
-
-/// Files on the command line: `TVIMP <files>` and `TVIMP --play <files>` play them, `TVIMP --queue <files>` adds
-/// them to the queue (Explorer's menu uses both). Folders count too.
-pub fn request_from_args(args: &[String]) -> Option<Request> {
-    let mut queue = false;
-    let mut paths = Vec::new();
-    for a in args.iter().skip(1) {
-        match a.as_str() {
-            "--queue" => queue = true,
-            "--play" => queue = false,
-            s if s.starts_with("--") => {}
-            s => {
-                let p = PathBuf::from(s);
-                if p.exists() {
-                    paths.push(p);
-                }
-            }
-        }
-    }
-    (!paths.is_empty()).then_some(Request { queue, paths })
-}
-
-/// The tag of this TVIMP's settings folder: a test copy with its own settings never talks to the real one.
-fn tag() -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in crate::paths::config_dir().to_string_lossy().to_lowercase().bytes() {
-        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{:08x}", h as u32)
-}
+use crate::handover::{decode, encode, quit, received, show_window, tag, with_player, Request};
 
 fn class_name() -> HSTRING {
     HSTRING::from(format!("TVIMP-desktop-{}", tag()))
@@ -78,26 +39,6 @@ fn class_name() -> HSTRING {
 
 /// Marks WM_COPYDATA messages as ours ("TVMP").
 const COPY_ID: usize = 0x5456_4d50;
-
-fn encode(req: Option<&Request>) -> Vec<u8> {
-    let mut s = String::from(match req {
-        None => "show",
-        Some(r) if r.queue => "queue",
-        Some(_) => "play",
-    });
-    for p in req.map(|r| r.paths.as_slice()).unwrap_or_default() {
-        s.push('\n');
-        s.push_str(&p.to_string_lossy());
-    }
-    s.into_bytes()
-}
-
-fn decode(bytes: &[u8]) -> Option<(String, Vec<PathBuf>)> {
-    let s = std::str::from_utf8(bytes).ok()?;
-    let mut lines = s.split('\n');
-    let kind = lines.next()?.to_string();
-    Some((kind, lines.filter(|l| !l.is_empty()).map(PathBuf::from).collect()))
-}
 
 /// Another TVIMP with the same settings already runs: it gets the files (or is brought up) and this one ends
 /// (returns true). Otherwise this TVIMP becomes the one (the named mutex stays held until it exits).
@@ -146,8 +87,6 @@ static TRAY_SHOWN: AtomicBool = AtomicBool::new(false);
 /// What the tray menu and tooltip say.
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static TIP: Mutex<String> = Mutex::new(String::new());
-/// The window was closed into the tray (the event loop keeps running).
-static QUITTING: AtomicBool = AtomicBool::new(false);
 
 fn hwnd() -> Option<HWND> {
     let h = HWND_MSG.load(Ordering::Acquire);
@@ -301,12 +240,6 @@ unsafe fn tray_menu(hwnd: HWND) {
     });
 }
 
-fn with_player(f: impl FnOnce(&mut crate::player::Playback)) {
-    if let Some(pb) = crate::player::get() {
-        f(&mut pb.borrow_mut());
-    }
-}
-
 /// The "Close to the tray" switch: the icon shows while it is on.
 pub fn set_tray(on: bool) {
     TRAY_WANT.store(on, Ordering::Release);
@@ -315,6 +248,11 @@ pub fn set_tray(on: bool) {
             let _ = PostMessageW(Some(h), WM_TRAY_SET, WPARAM(on as usize), LPARAM(0));
         }
     }
+}
+
+/// Windows always has a tray.
+pub fn tray_works() -> bool {
+    true
 }
 
 /// Playback changed: the tray menu's Play / Pause and the tooltip follow.
@@ -335,160 +273,12 @@ pub fn now_playing(text: Option<String>, playing: bool) {
     }
 }
 
-/// The window's close button: into the tray when that is on (the music keeps playing), else TVIMP ends.
-pub fn close_requested() -> slint::CloseRequestResponse {
-    let tray = crate::ui::app().is_some_and(|a| a.try_borrow().map(|a| a.cfg.close_to_tray).unwrap_or(false));
-    if tray && !QUITTING.load(Ordering::Acquire) {
-        set_tray(true);
-    } else {
-        let _ = slint::quit_event_loop();
-    }
-    slint::CloseRequestResponse::HideWindow
-}
-
-/// Ends TVIMP (the tray's Quit).
-pub fn quit() {
-    QUITTING.store(true, Ordering::Release);
-    let _ = slint::quit_event_loop();
-}
-
 /// Ends the tray icon when TVIMP ends (a dead icon would stay by the clock until the mouse passes over it).
 pub fn shutdown() {
     if let Some(h) = hwnd() {
         if TRAY_SHOWN.load(Ordering::Acquire) {
             unsafe { notify(h, NIM_DELETE) };
         }
-    }
-}
-
-fn main_window() -> Option<MainWindow> {
-    crate::ui::app().and_then(|a| a.try_borrow().ok().and_then(|a| a.ui.upgrade()))
-}
-
-/// Brings the window back (from the tray, from behind other windows).
-pub fn show_window() {
-    let Some(ui) = main_window() else { return };
-    let _ = ui.show();
-    ui.window().set_minimized(false);
-    use slint::winit_030::WinitWindowAccessor;
-    ui.window().with_winit_window(|w| w.focus_window());
-}
-
-/// The "Always on top" switch.
-pub fn set_on_top(ui: &MainWindow, on: bool) {
-    use slint::winit_030::winit::window::WindowLevel;
-    use slint::winit_030::WinitWindowAccessor;
-    ui.window().with_winit_window(|w| w.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }));
-}
-
-thread_local! {
-    /// Files handed over in quick succession (Explorer starts one TVIMP per selected file): gathered, then played
-    /// together in the order they came.
-    static PENDING: RefCell<Option<(bool, Vec<PathBuf>)>> = const { RefCell::new(None) };
-}
-
-/// A file or folder dropped on the window: into the queue (plays at once when nothing plays).
-pub fn dropped(p: PathBuf) {
-    received("queue", vec![p]);
-}
-
-fn received(kind: &str, paths: Vec<PathBuf>) {
-    debug(&format!("received {kind} {paths:?}"));
-    if kind == "show" || paths.is_empty() {
-        show_window();
-        return;
-    }
-    let queue = kind == "queue";
-    let first = PENDING.with(|p| {
-        let mut p = p.borrow_mut();
-        match p.as_mut() {
-            Some((_, v)) => {
-                v.extend(paths);
-                false
-            }
-            None => {
-                *p = Some((queue, paths));
-                true
-            }
-        }
-    });
-    if first {
-        slint::Timer::single_shot(Duration::from_millis(300), || {
-            if let Some((queue, paths)) = PENDING.with(|p| p.borrow_mut().take()) {
-                open(Request { queue, paths });
-            }
-        });
-    }
-}
-
-/// Every audio file of these paths (a folder: all its files, subfolders included, in name order).
-fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                dirs.push(p);
-            } else if crate::library::is_audio(&p) {
-                files.push(p);
-            }
-        }
-        let key = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        files.sort_by(|a, b| crate::library::natural_cmp(&key(a), &key(b)));
-        dirs.sort_by(|a, b| crate::library::natural_cmp(&key(a), &key(b)));
-        out.extend(files);
-        for d in dirs {
-            walk(&d, out);
-        }
-    }
-    let is_playlist = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u"));
-    let mut out = Vec::new();
-    for p in paths {
-        if p.is_dir() {
-            walk(p, &mut out);
-        } else if is_playlist(p) {
-            if let Some(pl) = crate::playlists::read(p) {
-                out.extend(pl.paths.iter().map(PathBuf::from).filter(|f| f.is_file() && crate::library::is_audio(f)));
-            }
-        } else if crate::library::is_audio(p) {
-            out.push(p.clone());
-        }
-    }
-    out
-}
-
-/// Development: `TVIMP_DESK_LOG=<file>` logs what other TVIMPs hand over.
-pub fn debug(line: &str) {
-    if let Some(p) = std::env::var_os("TVIMP_DESK_LOG") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-            let _ = writeln!(f, "{line}");
-        }
-    }
-}
-
-/// Plays the files (or adds them to the queue); files outside the library join it for this session.
-pub fn open(req: Request) {
-    let files = expand(&req.paths);
-    let Some(app) = crate::ui::app() else { return };
-    if files.is_empty() {
-        app.borrow().toast("Nothing TVIMP can play there");
-        return;
-    }
-    let tracks = app.borrow().scanner.add_files(&files);
-    debug(&format!("open queue={} files={files:?} tracks={tracks:?}", req.queue));
-    if tracks.is_empty() {
-        return;
-    }
-    if req.queue {
-        with_player(|p| p.enqueue(&tracks, false));
-        let n = tracks.len();
-        app.borrow().toast(&if n == 1 { "Added 1 track to the queue".to_string() } else { format!("Added {n} tracks to the queue") });
-    } else {
-        with_player(|p| p.play_list(tracks, 0, Some(false)));
-        show_window();
     }
 }
 
@@ -695,6 +485,8 @@ pub fn refresh_registration() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handover::request_from_args;
+    use std::path::PathBuf;
     use windows::Win32::System::Registry::RegLoadAppKeyW;
 
     /// The registry writes go into a private hive file (RegLoadAppKey), never into the real registry.

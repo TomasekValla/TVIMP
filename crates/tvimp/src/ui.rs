@@ -549,8 +549,7 @@ pub fn start(ui: &MainWindow) -> Rc<RefCell<App>> {
         ui.set_playlists(ModelRc::from(a.playlist_rows.clone()));
         ui.set_view(a.cfg.view);
         ui.set_has_library(!a.cfg.roots.is_empty());
-        ui.set_bg_vis(a.cfg.bg_visualizer);
-        ui.global::<crate::Theme>().set_see_through(a.cfg.bg_visualizer);
+        crate::visual::show(ui, &a.cfg);
     }
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.borrow().rebuild_playlists();
@@ -653,7 +652,6 @@ impl App {
         } else if !changed.is_empty() {
             // the playing track was just read (a file opened from outside the library): Windows' media overlay
             // gets its real title and cover
-            #[cfg(windows)]
             if let Some(t) = self.playing.filter(|t| changed.contains(t)) {
                 let lib = shared.lib.read().unwrap();
                 if let Some(tr) = lib.tracks.get(t) {
@@ -665,6 +663,9 @@ impl App {
                         tr.duration.unwrap_or(0.0),
                     );
                 }
+                drop(lib);
+                // the window too, after this borrow ends
+                slint::Timer::single_shot(Duration::ZERO, move || crate::player::tags_read(t));
             }
             match &self.mode {
                 Mode::Search(q) => {
@@ -3082,7 +3083,7 @@ impl App {
                     v.push(item("pl-remove", "Remove from this playlist", ic.get_x(), false));
                 }
                 v.push(sep());
-                v.push(item("delete", if many { "Move files to Recycle Bin" } else { "Move to Recycle Bin" }, ic.get_trash_2(), true));
+                v.push(item("delete", &format!("Move {}to {}", if many { "files " } else { "" }, crate::sys::BIN), ic.get_trash_2(), true));
                 v
             }
             MenuTarget::Folder(f) => {
@@ -3100,7 +3101,7 @@ impl App {
                     } else {
                         item("f-exclude", "Hide from search and lists", ic.get_eye_off(), false)
                     },
-                    item("f-reveal", "Open in Explorer", ic.get_external_link(), false),
+                    item("f-reveal", crate::sys::SHOW_FOLDER, ic.get_external_link(), false),
                     item("f-rescan", "Rescan library", ic.get_refresh_cw(), false),
                 ];
                 if is_root {

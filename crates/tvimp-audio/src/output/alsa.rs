@@ -243,6 +243,10 @@ pub struct Stream {
     pub device: DeviceInfo,
     pub underruns: Arc<AtomicU64>,
     pub frames: Arc<AtomicU64>,
+    /// The card went away (unplugged) while playing.
+    pub lost: Arc<AtomicBool>,
+    /// Never set here: PipeWire moves the default stream to a new output by itself.
+    pub moved: Arc<AtomicBool>,
 }
 
 impl Drop for Stream {
@@ -281,7 +285,8 @@ impl Stream {
         let stop = Arc::new(AtomicBool::new(false));
         let underruns = Arc::new(AtomicU64::new(0));
         let frames = Arc::new(AtomicU64::new(0));
-        let (st, un, fr) = (stop.clone(), underruns.clone(), frames.clone());
+        let lost = Arc::new(AtomicBool::new(false));
+        let (st, un, fr, lo) = (stop.clone(), underruns.clone(), frames.clone(), lost.clone());
         let handle = Handle(pcm);
         let (tx, rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -289,11 +294,11 @@ impl Stream {
             .spawn(move || {
                 let handle = handle;
                 let _ = tx.send(());
-                run(l, handle.0, format, period, fill, st, un, fr);
+                run(l, handle.0, format, period, fill, st, un, fr, lo);
             })
             .map_err(|e| Error::Device(e.to_string()))?;
         let _ = rx.recv();
-        Ok(Stream { stop, thread: Some(thread), format, mode, device, underruns, frames })
+        Ok(Stream { stop, thread: Some(thread), format, mode, device, underruns, frames, lost, moved: Arc::default() })
     }
 }
 
@@ -385,7 +390,7 @@ fn alsa_format(bytes: u16, valid: u16) -> c_int {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, stop: Arc<AtomicBool>, underruns: Arc<AtomicU64>, frames: Arc<AtomicU64>) {
+fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, stop: Arc<AtomicBool>, underruns: Arc<AtomicU64>, frames: Arc<AtomicU64>, lost: Arc<AtomicBool>) {
     let ch = format.channels as usize;
     let mut samples = vec![0i32; period * ch];
     let mut bytes = vec![0u8; period * ch * format.container_bytes as usize];
@@ -413,6 +418,7 @@ fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, s
                 underruns.fetch_add(1, Ordering::Relaxed);
                 // underrun / suspend: recover and go on
                 if unsafe { (l.pcm_recover)(pcm, w as c_int, 1) } < 0 {
+                    lost.store(true, Ordering::Release);
                     stop.store(true, Ordering::Release);
                 }
                 continue;

@@ -222,9 +222,11 @@ export component Btn inherits Rectangle {
     in property <image> icon;
     in property <bool> has-icon: true;
     in property <bool> primary;
+    // no room for the words: only the icon
+    in property <bool> short;
     callback clicked();
     height: 40px;
-    width: row.preferred-width + 36px;
+    width: root.short ? 42px : row.preferred-width + 36px;
     border-radius: 12px;
     background: primary ? transparent : (ta.has-hover ? #ffffff12 : #ffffff0b);
     border-width: primary ? 0 : 1px;
@@ -242,7 +244,7 @@ export component Btn inherits Rectangle {
             alignment: center;
             Ico { source: root.icon; size: 17px; colorize: root.primary ? #ffffff : Theme.text; }
         }
-        Text {
+        if !root.short: Text {
             text: root.text;
             vertical-alignment: center;
             font-family: Theme.body;
@@ -254,6 +256,16 @@ export component Btn inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+        changed has-hover => {
+            if self.has-hover && root.short {
+                Tip.text = root.text;
+                Tip.x = root.absolute-position.x + root.width / 2;
+                Tip.y = root.absolute-position.y + root.height + 6px;
+                Tip.show = true;
+            } else if Tip.text == root.text {
+                Tip.show = false;
+            }
+        }
     }
 }
 
@@ -702,6 +714,8 @@ export component Marquee inherits Rectangle {
 // Whether the player plays (paused: the playing track's bars stand still as three dots, like Spotify).
 export global PlayState {
     in-out property <bool> playing;
+    // light mode: nothing moves by itself
+    in-out property <bool> light;
 }
 
 export component EqBars inherits Rectangle {
@@ -711,8 +725,8 @@ export component EqBars inherits Rectangle {
     // pause / play glides between the moving bars and three still dots (no jump)
     property <float> mix: playing ? 1 : 0;
     animate mix { duration: 380ms; easing: ease-in-out; }
-    // the bars keep moving while they settle; fully paused, nothing redraws
-    property <float> t: mix > 0.001 ? animation-tick() / 1ms / 900 : 0;
+    // the bars keep moving while they settle; fully paused (or in light mode), nothing redraws
+    property <float> t: PlayState.light ? 0.2 : mix > 0.001 ? animation-tick() / 1ms / 900 : 0;
     for i in 3: Rectangle {
         x: i * 5px;
         width: 3px;

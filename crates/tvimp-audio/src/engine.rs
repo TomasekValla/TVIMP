@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::decode::{Decoder, SourceFormat};
-use crate::dsp::{Chain, Params};
+use crate::dsp::{Chain, Meters, Params};
 use crate::output::{fidelity, DeviceFormat, DeviceInfo, Fidelity, ShareMode};
 use crate::ring::{ring, Producer};
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -128,6 +128,8 @@ struct Shared {
     muted: AtomicBool,
     /// The DSP chain is changing the samples (not bypassed).
     dsp_active: AtomicBool,
+    /// What the dynamics stages did since the UI last asked.
+    meters: Mutex<Meters>,
     /// Length in frames of the track the device plays now (u64::MAX = unknown).
     total: AtomicU64,
     /// The last samples handed to the device (mono), for the spectrum and the visualizer. The
@@ -202,6 +204,7 @@ impl Player {
             paused_output: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             dsp_active: AtomicBool::new(false),
+            meters: Mutex::new(Meters::default()),
             total: AtomicU64::new(total.unwrap_or(u64::MAX)),
             scope: Mutex::new(Scope { buf: vec![0.0; SCOPE_LEN], pos: 0 }),
         });
@@ -258,6 +261,14 @@ impl Player {
     /// The sound controls are changing the samples right now.
     pub fn dsp_active(&self) -> bool {
         self.shared.dsp_active.load(Ordering::Acquire)
+    }
+
+    /// The limiter's deepest reduction since the last call, the leveler's gain and the compressor's reduction now.
+    pub fn take_meters(&self) -> Meters {
+        let Ok(mut m) = self.shared.meters.lock() else { return Meters::default() };
+        let now = *m;
+        m.limit_db = 0.0;
+        now
     }
 
     pub fn output(&self) -> Option<OutputStatus> {
@@ -458,7 +469,6 @@ impl Worker {
 
     /// The device went away: pause where the music was (like the big players: headphones out = silence, not the
     /// speakers). The Windows default changed (headphones plugged in): continue there.
-    #[cfg(windows)]
     fn watch_device(&mut self) {
         let Some(s) = &self.stream else { return };
         if s.lost.load(Ordering::Acquire) {
@@ -477,11 +487,8 @@ impl Worker {
             }
         }
     }
-    #[cfg(not(windows))]
-    fn watch_device(&mut self) {}
 
     /// A paused stream whose device went away is thrown away before playing again.
-    #[cfg(windows)]
     fn drop_dead_stream(&mut self) {
         if self.stream.as_ref().is_some_and(|s| s.lost.load(Ordering::Acquire) || s.moved.load(Ordering::Acquire)) {
             let pos = self.shared.position();
@@ -489,8 +496,6 @@ impl Worker {
             self.restart_at(pos);
         }
     }
-    #[cfg(not(windows))]
-    fn drop_dead_stream(&mut self) {}
 
     fn command(&mut self, cmd: Cmd) {
         match cmd {
@@ -852,6 +857,10 @@ impl Worker {
                     Some(c) => {
                         c.process(&self.scratch, &mut self.processed, self.dither_bits);
                         self.shared.dsp_active.store(!c.bypassed(), Ordering::Release);
+                        let now = if c.bypassed() { Meters::default() } else { c.meters() };
+                        if let Ok(mut m) = self.shared.meters.lock() {
+                            *m = Meters { limit_db: m.limit_db.min(now.limit_db), ..now };
+                        }
                         c.tempo()
                     }
                     None => {
@@ -997,6 +1006,7 @@ mod tests {
             paused_output: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             dsp_active: AtomicBool::new(false),
+            meters: Mutex::new(Meters::default()),
             total: AtomicU64::new(u64::MAX),
             scope: Mutex::new(Scope { buf: vec![0.0; SCOPE_LEN], pos: 0 }),
         });

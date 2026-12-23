@@ -20,7 +20,8 @@ tvimp-audio = { path = "../tvimp-audio" }
 # cover thumbnails: embedded pictures are JPEG / PNG (rarely WebP / BMP / GIF)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# sound.json and the headphone profiles are read by people: their keys keep an order
+serde_json = { version = "1", features = ["preserve_order"] }
 # native "choose folder" dialogs
 rfd = "0.17"
 opener = { version = "0.8", features = ["reveal"] }
@@ -48,6 +49,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Time",
     "Win32_System_Threading",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_WinRT",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -57,6 +59,11 @@ windows = { version = "0.62", features = [
     "Storage",
     "Storage_Streams",
 ] }
+
+# the media controls and the tray speak D-Bus (Slint's accessibility brings zbus along anyway)
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+libc = "0.2"
 
 [build-dependencies]
 slint-build = "1"

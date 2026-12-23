@@ -1,0 +1,567 @@
+// Preamp, headphone profiles and the experimental dynamics: two cards of the full-screen sound column. The values
+// come from src/tone_ui.rs through the global `ToneUi`.
+
+import { Theme, Motion } from "theme.slint";
+import { Icons } from "icons.slint";
+import { WheelLatch, IconBtn, Slider, Switch } from "widgets.slint";
+import { Deck, Chip } from "deck.slint";
+
+export struct HpFilter {
+    on: bool,
+    kind: string,
+    icon: string,
+    freq: string,
+    gain: string,
+    q: string,
+    has-gain: bool,
+}
+
+export struct HpChip {
+    index: int,
+    name: string,
+    active: bool,
+}
+
+export struct HpLine {
+    chips: [HpChip],
+}
+
+// a value with its label (dynamics)
+export struct ToneNum {
+    label: string,
+    unit: string,
+    value: string,
+}
+
+export global ToneUi {
+    // preamp
+    in property <bool> preamp-auto;
+    in property <float> preamp-db;
+    in property <string> preamp-text;
+    in property <string> preamp-note;
+    in property <bool> preamp-warn;
+    callback set-preamp-auto(bool);
+    callback set-preamp(float);
+    // the profile
+    in property <bool> hp-on;
+    in property <bool> hp-chosen;
+    in property <string> hp-name;
+    in property <string> hp-note;
+    in property <string> hp-preamp;
+    in property <string> hp-problem;
+    in property <[HpLine]> hp-lines;
+    in property <[HpFilter]> hp-filters;
+    in-out property <bool> hp-edit;
+    callback hp-width(length);
+    callback hp-toggle(bool);
+    callback hp-pick(int);
+    // "new", "import", "paste", "copy", "folder", "rename", "delete"
+    callback hp-do(string);
+    // "peak", "treble"
+    callback hp-add(string);
+    // row, column (0 Hz, 1 dB, 2 Q); the preamp is row -1
+    callback hp-edited(int, int, string);
+    callback hp-wheel(int, int, float, bool);
+    callback hp-row(int, string);
+    callback hp-type(int, length, length);
+    // dynamics
+    in property <bool> lev-on;
+    in property <int> lev-preset: -1;
+    in property <[ToneNum]> lev-nums;
+    in property <string> lev-now;
+    in property <bool> comp-on;
+    in property <int> comp-preset: -1;
+    in property <[ToneNum]> comp-nums;
+    in property <string> comp-now;
+    // the graph: the track's loudness and what the dynamics make of it (paths as large as the graph), a line of text
+    // instead of it, and one under it
+    in property <string> dyn-before;
+    in property <string> dyn-after;
+    in property <string> dyn-state;
+    in property <string> dyn-note;
+    // on screen or not, and the graph's width
+    callback dyn-near(bool, length);
+    // the text for a place in the track (0-1); the second value only makes it follow a change of the lines
+    pure callback dyn-at(float, string) -> string;
+    // which: 0 leveler, 1 compressor
+    callback dyn-toggle(int, bool);
+    callback dyn-preset(int, int);
+    callback dyn-edited(int, int, string);
+    callback dyn-wheel(int, int, float, bool);
+    callback done-editing();
+}
+
+// A number that can be typed over; the wheel changes it (Shift: finer).
+component NumField inherits Rectangle {
+    in property <string> value;
+    in property <string> unit;
+    in property <bool> enabled: true;
+    callback edited(string);
+    callback wheel(float, bool);
+    height: 30px;
+    min-width: 40px;
+    border-radius: 9px;
+    background: nf-in.has-focus ? #0f0c1c : (nf-ta.has-hover && root.enabled ? #ffffff12 : #ffffff0a);
+    border-width: 1px;
+    border-color: nf-in.has-focus ? Theme.violet : #ffffff1a;
+    opacity: root.enabled ? 1 : 0.35;
+    clip: true;
+    animate background, border-color { duration: Motion.fast; }
+    changed value => { if !nf-in.has-focus { nf-in.text = root.value; } }
+    init => { nf-in.text = root.value; }
+    nf-ta := TouchArea {
+        mouse-cursor: text;
+        enabled: root.enabled;
+        clicked => { nf-in.focus(); nf-in.select-all(); }
+        scroll-event(e) => {
+            if WheelLatch.on || !root.enabled || nf-in.has-focus || e.delta-y + e.delta-x == 0 { return reject; }
+            root.wheel(e.delta-y + e.delta-x > 0 ? 1 : -1, e.modifiers.shift);
+            return accept;
+        }
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 4px;
+        nf-in := TextInput {
+            property <bool> cancelled;
+            enabled: root.enabled;
+            vertical-alignment: center;
+            single-line: true;
+            font-size: 12.5px;
+            font-weight: 600;
+            color: Theme.text;
+            selection-background-color: #8455ff88;
+            accepted => { ToneUi.done-editing(); }
+            key-pressed(e) => {
+                if e.text == Key.Escape {
+                    self.cancelled = true;
+                    ToneUi.done-editing();
+                    return accept;
+                }
+                reject
+            }
+            changed has-focus => {
+                if !self.has-focus {
+                    if !self.cancelled && self.text != root.value { root.edited(self.text); }
+                    self.cancelled = false;
+                    self.text = root.value;
+                }
+            }
+        }
+        if root.unit != "": Text { text: root.unit; font-size: 11px; color: Theme.faint; vertical-alignment: center; }
+    }
+}
+
+component Head inherits Text {
+    vertical-alignment: center;
+    font-family: Theme.head;
+    font-weight: 700;
+    font-size: 13.12px;
+    letter-spacing: 1.5744px;
+    color: #9aa6bd;
+}
+
+component Col inherits Text {
+    font-family: Theme.head;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 1.2px;
+    color: Theme.faint;
+    horizontal-alignment: center;
+}
+
+component Note inherits Text {
+    font-size: 12px;
+    color: #9aa6bd;
+    wrap: word-wrap;
+}
+
+component Card inherits Rectangle {
+    height: card-col.preferred-height;
+    border-radius: 24px;
+    background: #10131bf5;
+    border-width: 1px;
+    border-color: #ffffff24;
+    TouchArea { }
+    card-col := VerticalLayout {
+        padding-top: 16px;
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-bottom: 18px;
+        @children
+    }
+}
+
+export component PreampCard inherits Card {
+    VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            height: 30px;
+            spacing: 8px;
+            Head { text: "PREAMP"; }
+            Rectangle { }
+            VerticalLayout {
+                alignment: center;
+                Chip {
+                    label: "Auto";
+                    active: ToneUi.preamp-auto;
+                    clicked => { ToneUi.set-preamp-auto(!ToneUi.preamp-auto); }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            pa := Slider {
+                horizontal-stretch: 1;
+                height: 30px;
+                bar: 5px;
+                // -24 .. +6 dB
+                value: (ToneUi.preamp-db + 24) / 30;
+                moved(v) => { ToneUi.set-preamp(v * 30 - 24); }
+                committed(v) => { ToneUi.set-preamp(v * 30 - 24); }
+            }
+            Text {
+                width: 74px;
+                text: ToneUi.preamp-text;
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: ToneUi.preamp-note;
+            font-size: 12px;
+            color: ToneUi.preamp-warn ? Theme.warn : #9aa6bd;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component HeadphonesCard inherits Card {
+    changed width => { ToneUi.hp-width(self.width); }
+    init => { ToneUi.hp-width(self.width); }
+    VerticalLayout {
+        spacing: 12px;
+        HorizontalLayout {
+            height: 30px;
+            spacing: 6px;
+            Head { text: "HEADPHONES"; }
+            Rectangle { }
+            VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 15px; boxed: false; icon: Icons.plus; tip: "New profile"; clicked => { ToneUi.hp-do("new"); } } }
+            VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 15px; boxed: false; icon: Icons.folder-input; tip: "Import a file (JSON, Equalizer APO, AutoEq)"; clicked => { ToneUi.hp-do("import"); } } }
+            VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 15px; boxed: false; icon: Icons.list-plus; tip: "Paste a profile from the clipboard"; clicked => { ToneUi.hp-do("paste"); } } }
+            VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 15px; boxed: false; icon: Icons.folder-open; tip: "Open the folder with sound.json and the profiles"; clicked => { ToneUi.hp-do("folder"); } } }
+            Rectangle { width: 4px; }
+            VerticalLayout {
+                alignment: center;
+                Switch { on: ToneUi.hp-on; toggled(v) => { ToneUi.hp-toggle(v); } }
+            }
+        }
+        if ToneUi.hp-lines.length == 0: Note {
+            text: "A correction for the headphones you wear, on top of the EQ and the same for every track. Make a new profile, or import one (TVIMP's JSON, Equalizer APO or AutoEq text).";
+        }
+        if ToneUi.hp-lines.length > 0: VerticalLayout {
+            spacing: 6px;
+            for line in ToneUi.hp-lines: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for c in line.chips: Chip { label: c.name; active: c.active; clicked => { ToneUi.hp-pick(c.index); } }
+            }
+        }
+        if ToneUi.hp-problem != "": Text { text: ToneUi.hp-problem; font-size: 12px; color: Theme.warn; wrap: word-wrap; }
+        if ToneUi.hp-chosen: VerticalLayout {
+            spacing: 10px;
+            opacity: ToneUi.hp-on ? 1 : 0.55;
+            if ToneUi.hp-note != "": Note { text: ToneUi.hp-note; }
+            HorizontalLayout {
+                height: 33px;
+                spacing: 6px;
+                VerticalLayout { alignment: center; Text { text: "Preamp"; font-size: 12.5px; color: Theme.dim; } }
+                VerticalLayout {
+                    alignment: center;
+                    width: 92px;
+                    NumField { value: ToneUi.hp-preamp; unit: ToneUi.hp-preamp == "auto" ? "" : "dB"; edited(t) => { ToneUi.hp-edited(-1, 1, t); } wheel(d, fine) => { ToneUi.hp-wheel(-1, 1, d, fine); } }
+                }
+                Rectangle { }
+                VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 14px; boxed: false; icon: Icons.copy; tip: "Copy this profile as JSON"; clicked => { ToneUi.hp-do("copy"); } } }
+                VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 14px; boxed: false; icon: Icons.pencil; tip: "Rename"; clicked => { ToneUi.hp-do("rename"); } } }
+                VerticalLayout { alignment: center; IconBtn { size: 30px; icon-size: 14px; boxed: false; icon: Icons.trash-2; tip: "Delete this profile"; clicked => { ToneUi.hp-do("delete"); } } }
+                Chip { label: ToneUi.hp-edit ? "Hide filters" : ToneUi.hp-filters.length + (ToneUi.hp-filters.length == 1 ? " filter" : " filters"); chevron: true; chevron-up: ToneUi.hp-edit; clicked => { ToneUi.hp-edit = !ToneUi.hp-edit; } }
+            }
+            if ToneUi.hp-edit: VerticalLayout {
+                spacing: 6px;
+                if ToneUi.hp-filters.length > 0: HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { width: 24px; }
+                    Col { text: "TYPE"; horizontal-stretch: 1; preferred-width: 0px; min-width: 40px; }
+                    Col { text: "HZ"; horizontal-stretch: 1; preferred-width: 0px; min-width: 40px; }
+                    Col { text: "DB"; horizontal-stretch: 1; preferred-width: 0px; min-width: 40px; }
+                    Col { text: "Q"; horizontal-stretch: 1; preferred-width: 0px; min-width: 40px; }
+                    Rectangle { width: 28px; }
+                }
+                for f[i] in ToneUi.hp-filters: HorizontalLayout {
+                    spacing: 8px;
+                    height: 30px;
+                    // on / off
+                    Rectangle {
+                        width: 24px;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: f.on ? Theme.teal : transparent;
+                            border-width: 2px;
+                            border-color: f.on ? Theme.teal : (on-ta.has-hover ? Theme.dim : Theme.faint);
+                            animate background, border-color { duration: Motion.fast; }
+                        }
+                        on-ta := TouchArea { mouse-cursor: pointer; clicked => { ToneUi.hp-row(i, "toggle"); } }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        min-width: 40px;
+                        border-radius: 9px;
+                        background: ty-ta.has-hover ? #ffffff12 : #ffffff0a;
+                        border-width: 1px;
+                        border-color: #ffffff1a;
+                        opacity: f.on ? 1 : 0.5;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 7px;
+                            if root.width > 560px: VerticalLayout {
+                                alignment: center;
+                                Path { width: 15px; height: 15px; viewbox-width: 24; viewbox-height: 24; commands: f.icon; stroke: Theme.teal; stroke-width: 1.5px; }
+                            }
+                            Text { text: f.kind; font-size: 12px; font-weight: 600; color: Theme.text; vertical-alignment: center; }
+                        }
+                        ty-ta := TouchArea { mouse-cursor: pointer; clicked => { ToneUi.hp-type(i, self.absolute-position.x, self.absolute-position.y + self.height + 6px); } }
+                    }
+                    NumField { horizontal-stretch: 1; preferred-width: 0px; opacity: f.on ? 1 : 0.5; value: f.freq; edited(t) => { ToneUi.hp-edited(i, 0, t); } wheel(d, fine) => { ToneUi.hp-wheel(i, 0, d, fine); } }
+                    NumField { horizontal-stretch: 1; preferred-width: 0px; opacity: !f.has-gain ? 0.3 : f.on ? 1 : 0.5; enabled: f.has-gain; value: f.gain; edited(t) => { ToneUi.hp-edited(i, 1, t); } wheel(d, fine) => { ToneUi.hp-wheel(i, 1, d, fine); } }
+                    NumField { horizontal-stretch: 1; preferred-width: 0px; opacity: f.on ? 1 : 0.5; value: f.q; edited(t) => { ToneUi.hp-edited(i, 2, t); } wheel(d, fine) => { ToneUi.hp-wheel(i, 2, d, fine); } }
+                    IconBtn { size: 28px; icon-size: 14px; boxed: false; icon: Icons.x; tip: "Remove this filter"; clicked => { ToneUi.hp-row(i, "remove"); } }
+                }
+                HorizontalLayout {
+                    padding-top: 4px;
+                    spacing: 6px;
+                    alignment: start;
+                    Chip { label: "+ Filter"; dashed: true; enabled: ToneUi.hp-filters.length < 32; clicked => { ToneUi.hp-add("peak"); } }
+                    Chip { label: "+ Tame the treble peak"; dashed: true; enabled: ToneUi.hp-filters.length < 32; clicked => { ToneUi.hp-add("treble"); } }
+                }
+                Note { text: "Click a number to type it, or turn the wheel over it (Shift: finer). The violet line in the graph above is this profile."; font-size: 11px; opacity: 0.8; }
+            }
+        }
+    }
+}
+
+component DynBlock inherits VerticalLayout {
+    in property <int> which;
+    in property <string> title;
+    in property <string> text;
+    in property <bool> on;
+    in property <int> preset;
+    in property <[ToneNum]> nums;
+    in property <string> now;
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Text { text: root.title; font-size: 14px; font-weight: 600; color: Theme.text; }
+            Text { text: root.text; font-size: 12px; color: Theme.dim; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch { on: root.on; toggled(v) => { ToneUi.dyn-toggle(root.which, v); } }
+        }
+    }
+    if root.on: HorizontalLayout {
+        spacing: 6px;
+        for n[i] in ["Light", "Medium", "Strong"]: Chip { label: n; active: root.preset == i; clicked => { ToneUi.dyn-preset(root.which, i); } }
+        Rectangle { }
+        Text { text: root.now; font-size: 12.5px; font-weight: 600; color: Theme.teal; vertical-alignment: center; }
+    }
+    if root.on: HorizontalLayout {
+        spacing: 8px;
+        for n[i] in root.nums: VerticalLayout {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            spacing: 5px;
+            Col { text: n.label; min-width: 0px; preferred-width: 0px; overflow: elide; }
+            NumField { value: n.value; unit: n.unit; edited(t) => { ToneUi.dyn-edited(root.which, i, t); } wheel(d, fine) => { ToneUi.dyn-wheel(root.which, i, d, fine); } }
+        }
+    }
+}
+
+component Legend inherits Rectangle {
+    in property <string> text;
+    in property <length> mark-height;
+    in property <color> mark;
+    width: 18px + t.preferred-width;
+    Rectangle { x: 0; width: 12px; height: root.mark-height; border-radius: min(2px, self.height / 2); background: root.mark; }
+    t := Text { x: 18px; text: root.text; font-size: 12px; color: Theme.dim; }
+}
+
+// Over the sound column while the output is Bit-perfect.
+export component ModeNotice inherits Rectangle {
+    callback normal();
+    height: mode-row.preferred-height;
+    border-radius: 18px;
+    background: #1b1810f8;
+    border-width: 1px;
+    border-color: #f5c76b59;
+    TouchArea { }
+    mode-row := HorizontalLayout {
+        padding: 13px;
+        padding-left: 18px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 3px;
+            Text { text: "Bit-perfect is on: nothing below is heard"; font-size: 13.5px; font-weight: 600; color: Theme.warn; wrap: word-wrap; }
+            Text { text: "The file goes to the device untouched. The EQ, effects and dynamics need Normal output."; font-size: 12px; color: Theme.dim; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Chip { label: "Switch to Normal"; active: true; clicked => { root.normal(); } }
+        }
+    }
+}
+
+// The loudness of the whole track: grey as it is, teal as the dynamics make it.
+component DynGraph inherits Rectangle {
+    in property <float> position;
+    callback seek(float);
+    property <length> h: 112px;
+    property <bool> ready: ToneUi.dyn-before != "";
+    height: self.h + 27px;
+    Rectangle {
+        height: root.h;
+        y: 0;
+        border-radius: 10px;
+        background: #0a0d14;
+        clip: true;
+        // the track's own loudness, then 10 and 20 dB under it (the graph shows +9 to -25 dB)
+        for d in root.ready ? [0, 10, 20] : []: Rectangle {
+            y: root.h * (9 + d) / 34;
+            height: 1px;
+            background: d == 0 ? #ffffff2e : #ffffff14;
+        }
+        if root.ready: Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            commands: ToneUi.dyn-before;
+            fill: ToneUi.dyn-after != "" ? #98a2b640 : #98a2b659;
+        }
+        if ToneUi.dyn-after != "": Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            commands: ToneUi.dyn-after;
+            stroke: Theme.teal;
+            stroke-width: 2px;
+        }
+        // where the music is
+        if root.ready: Rectangle {
+            x: clamp(root.position, 0, 1) * (parent.width - 1px);
+            width: 1px;
+            background: #ffffffb0;
+        }
+        for d in root.ready ? [0, 10, 20] : []: Text {
+            x: 8px;
+            y: root.h * (9 + d) / 34 + 1px;
+            text: d == 0 ? "average" : "\u{2212}" + d + " dB";
+            font-size: 10px;
+            color: #c3cbd9;
+            opacity: 0.75;
+        }
+        if hover.has-hover && root.ready: Rectangle {
+            x: clamp(hover.mouse-x, 0px, parent.width - 1px);
+            width: 1px;
+            background: #ffffff50;
+        }
+        if !root.ready: Text { width: parent.width - 32px; text: ToneUi.dyn-state; font-size: 12.5px; color: Theme.dim; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+        hover := TouchArea {
+            mouse-cursor: root.ready ? MouseCursor.pointer : MouseCursor.default;
+            clicked => { if root.ready { root.seek(clamp(self.mouse-x / self.width, 0, 1)); } }
+        }
+    }
+    HorizontalLayout {
+        y: root.h + 9px;
+        height: 18px;
+        spacing: 14px;
+        if root.ready: Legend { text: "Original"; mark-height: 9px; mark: #98a2b680; }
+        if ToneUi.dyn-after != "": Legend { text: "With dynamics"; mark-height: 2px; mark: Theme.teal; }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: hover.has-hover && root.ready ? ToneUi.dyn-at(hover.mouse-x / hover.width, ToneUi.dyn-after) : ToneUi.dyn-note;
+            font-size: 12px;
+            color: hover.has-hover ? Theme.text : Theme.dim;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component DynamicsCard inherits Card {
+    // the card is on screen (the graph reads the track only then)
+    in property <bool> near;
+    in property <float> position;
+    callback seek(float);
+    changed near => { ToneUi.dyn-near(self.near, self.width - 36px); }
+    changed width => { ToneUi.dyn-near(self.near, self.width - 36px); }
+    init => { if self.near { ToneUi.dyn-near(true, self.width - 36px); } }
+    VerticalLayout {
+        spacing: 16px;
+        HorizontalLayout {
+            height: 30px;
+            spacing: 10px;
+            Head { text: "DYNAMICS"; }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: tag.preferred-width + 18px;
+                    height: 21px;
+                    border-radius: 7px;
+                    background: #f5c76b14;
+                    border-width: 1px;
+                    border-color: #f5c76b40;
+                    tag := Text { text: "Experiment"; font-size: 11px; font-weight: 600; color: Theme.warn; }
+                }
+            }
+            Rectangle { }
+        }
+        Note {
+            text: "Not recommended for normal listening. Both flatten the quiet and loud parts the artist put there on purpose. Handy at night or in a noisy place.";
+        }
+        DynGraph { position: root.position; seek(f) => { root.seek(f); } }
+        DynBlock {
+            which: 0;
+            title: "Level inside a track";
+            text: "Turns quiet passages up and loud ones down, slowly, over a few seconds.";
+            on: ToneUi.lev-on;
+            preset: ToneUi.lev-preset;
+            nums: ToneUi.lev-nums;
+            now: Deck.bit-perfect-mode ? "" : ToneUi.lev-now;
+        }
+        Rectangle { height: 1px; background: #ffffff14; }
+        DynBlock {
+            which: 1;
+            title: "Compressor";
+            text: "Pushes peaks down at once and lifts the rest. Everything sounds denser and closer.";
+            on: ToneUi.comp-on;
+            preset: ToneUi.comp-preset;
+            nums: ToneUi.comp-nums;
+            now: Deck.bit-perfect-mode ? "" : ToneUi.comp-now;
+        }
+    }
+}

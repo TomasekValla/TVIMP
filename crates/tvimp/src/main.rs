@@ -9,22 +9,25 @@ mod audio_eq;
 mod audio_rack;
 mod config;
 mod covers;
-#[cfg(windows)]
+#[cfg_attr(target_os = "linux", path = "desktop_linux.rs")]
 mod desktop;
 mod dialogs;
+mod dyn_graph;
 mod fileops;
 mod fullscreen;
 mod integrations;
 mod library;
 mod lyrics;
 mod mini;
-#[cfg(windows)]
+#[cfg_attr(target_os = "linux", path = "media_linux.rs")]
 mod media;
 mod output;
 mod paths;
+mod perf;
 mod player;
 mod playlists;
 mod scroll;
+mod handover;
 mod history;
 mod search;
 mod settings;
@@ -33,8 +36,11 @@ mod shortcuts;
 mod snapshot;
 mod stats;
 mod sound;
+mod sound_file;
 mod sys;
 mod tags;
+mod tone;
+mod tone_ui;
 mod ui;
 mod update;
 mod visual;
@@ -65,6 +71,14 @@ fn main() {
         default_hook(info);
     }));
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--sound") {
+        std::process::exit(sound_file::cli(&args[2..]));
+    }
+    // the install script: the app menu entry for this user
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("--install-desktop") {
+        std::process::exit(if desktop::install_desktop() { 0 } else { 1 });
+    }
     if args.get(1).map(String::as_str) == Some("--scan-test") {
         scan_test(&args[2..]);
         return;
@@ -109,13 +123,10 @@ fn main() {
         return;
     }
     // started by an update: the old TVIMP ends first, then its leftover exe goes
-    #[cfg(windows)]
     update::wait_for_previous(&args);
     update::clean_old();
     // one TVIMP at a time: files opened from Explorer go to the running one
-    #[cfg(windows)]
-    let open_request = desktop::request_from_args(&args);
-    #[cfg(windows)]
+    let open_request = handover::request_from_args(&args);
     if desktop::hand_off(open_request.as_ref()) {
         return;
     }
@@ -132,6 +143,12 @@ fn main() {
         let _ = selector.select();
     }
     let ui = MainWindow::new().expect("create the main window");
+    // the window belongs to tvimp.desktop (Wayland takes its name and icon from there). Slint knows its platform only
+    // once a component exists, and the window itself is made later, when it is shown.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = slint::set_xdg_app_id("tvimp") {
+        eprintln!("app id: {e}");
+    }
     let app = ui::start(&ui);
     player::init(&ui);
     sound::init(&ui);
@@ -140,20 +157,24 @@ fn main() {
     tags::wire(&ui);
     settings::wire(&ui);
     scroll::install(&ui);
+    sound_file::start();
+    ui.set_on_linux(cfg!(target_os = "linux"));
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
-    #[cfg(windows)]
     {
         desktop::start(app.borrow().cfg.close_to_tray);
         if std::env::var_os("TVIMP_CONFIG_DIR").is_none() {
             desktop::refresh_registration();
         }
-        ui.window().on_close_requested(desktop::close_requested);
+        ui.window().on_close_requested(handover::close_requested);
     }
     ui.show().expect("show the main window");
+    // development: TVIMP_PERF=1 measures how smoothly it runs, prints the numbers and ends
+    if std::env::var_os("TVIMP_PERF").is_some() {
+        slint::Timer::single_shot(std::time::Duration::from_secs(3), || perf::start(true));
+    }
     if std::env::var_os("TVIMP_NO_MAXIMIZE").is_none() {
         ui.window().set_maximized(true);
     }
-    #[cfg(windows)]
     {
         // the real window exists once the event loop runs: on top and the media controls wait for it
         let weak = ui.as_weak();
@@ -166,7 +187,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else { return t2.stop() };
             if let Some(h) = media::window_handle(&ui) {
                 if on_top {
-                    desktop::set_on_top(&ui, true);
+                    handover::set_on_top(&ui, true);
                 }
                 media::start(h);
                 // development: TVIMP_MINI=1 opens the mini player at start
@@ -180,7 +201,7 @@ fn main() {
         });
         std::mem::forget(timer);
         if let Some(req) = open_request {
-            slint::Timer::single_shot(std::time::Duration::from_millis(50), move || desktop::open(req));
+            slint::Timer::single_shot(std::time::Duration::from_millis(50), move || handover::open(req));
         }
     }
     // a look for updates a little after the start (Settings > About can turn it off)
@@ -189,7 +210,6 @@ fn main() {
     }
     // the window's close button ends the loop (or hides the window into the tray)
     slint::run_event_loop_until_quit().expect("run the UI");
-    #[cfg(windows)]
     desktop::shutdown();
     let _ = ui.hide();
     player::shutdown();

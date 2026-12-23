@@ -39,6 +39,9 @@ thread_local! {
         Ok("spring") => Mode::Spring,
         Ok("curve") => Mode::Curve,
         Ok("vsync") => Mode::Vsync,
+        Ok("paced") => Mode::Paced,
+        // the pacing needs the monitor's timing from Windows; elsewhere the compositor paces the frames
+        _ if !cfg!(windows) => Mode::Vsync,
         _ => Mode::Paced,
     });
 }
@@ -516,9 +519,11 @@ pub fn harness_step(ms: u64) {
 /// Hooks the glides (and the benchmarks' frame timing) to the window's frames.
 pub fn install(ui: &MainWindow) {
     let weak = ui.as_weak();
-    let _ = ui.window().set_rendering_notifier(move |state, _| match state {
+    let _ = ui.window().set_rendering_notifier(move |state, api| match state {
+        slint::RenderingState::RenderingSetup => crate::perf::setup(api),
         slint::RenderingState::BeforeRendering => {
             crate::snapshot::bench_before();
+            crate::perf::before_frame();
             if let Some(ui) = weak.upgrade() {
                 before_frame(&ui);
             }
@@ -526,6 +531,7 @@ pub fn install(ui: &MainWindow) {
         slint::RenderingState::AfterRendering => {
             after_frame();
             crate::snapshot::bench_after();
+            crate::perf::after_frame();
         }
         _ => {}
     });
@@ -539,9 +545,8 @@ pub fn install(ui: &MainWindow) {
                 return pace();
             }
             // files or folders dragged in from Explorer join the queue (several at once arrive one by one)
-            #[cfg(windows)]
             if let winit::event::WindowEvent::DroppedFile(p) = ev {
-                crate::desktop::dropped(p.clone());
+                crate::handover::dropped(p.clone());
                 return EventResult::PreventDefault;
             }
             EventResult::Propagate

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
+use slint::{ComponentHandle, Model, LogicalPosition, PhysicalSize};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -107,6 +107,12 @@ impl Harness {
         self.advance(16);
     }
 
+    fn key(&self, text: &str) {
+        self.window.dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        self.window.dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+        self.advance(16);
+    }
+
     fn click(&self, x: f32, y: f32, button: PointerEventButton) {
         self.mouse(x, y);
         let position = LogicalPosition::new(x, y);
@@ -134,6 +140,318 @@ impl Harness {
         }
         println!("shot {name}");
     }
+}
+
+/// Where the player bar's volume slider sits: its left and right end and its line (logical px).
+fn volume_slider(size: (u32, u32)) -> (f32, f32, f32) {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let bar = 470f32.min(w * 0.27).min(250.0);
+    (w - 22.0 - bar + 38.0, w - 22.0 - 48.0, h - 18.0)
+}
+
+/// The player bar at every window width, with the longest output text: the volume must be whole and work.
+fn bar_set(h: &mut Harness, ui: &crate::MainWindow, app: &Rc<RefCell<crate::ui::App>>) {
+    let start = app.borrow().cfg.volume;
+    // a full sidebar, as after months of use: pinned folders and playlists
+    let row = ui.get_tree().row_data(0).unwrap_or_default();
+    let many = |n: usize| slint::ModelRc::new(slint::VecModel::from(vec![row.clone(); n]));
+    ui.set_pinned(many(4));
+    ui.set_playlists(many(12));
+    for (w, hh) in [(1100, 680), (1280, 720), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440)] {
+        h.resize(w, hh);
+        for chip in ["Normal", "Not bit-perfect"] {
+            ui.set_chip_text(chip.into());
+            h.advance(100);
+            let (x0, x1, y) = volume_slider(h.size);
+            let mut got = Vec::new();
+            for x in [x0 + 1.0, (x0 + x1) / 2.0, x1 - 1.0] {
+                h.click(x, y, PointerEventButton::Left);
+                got.push((app.borrow().cfg.volume * 100.0).round() as i32);
+            }
+            h.window.dispatch_event(WindowEvent::PointerScrolled { position: LogicalPosition::new(x1 + 30.0, y), delta_x: 0.0, delta_y: -120.0 });
+            h.advance(30);
+            got.push((app.borrow().cfg.volume * 100.0).round() as i32);
+            let ok = got[0] <= 2 && (48..=52).contains(&got[1]) && got[2] >= 98 && got[3] == got[2] - 2;
+            println!("volume {w}x{hh} [{chip}]: left, middle, right, wheel on the number = {got:?} {}", if ok { "OK" } else { "MISMATCH" });
+            if let Some(pb) = crate::player::get() {
+                pb.borrow_mut().set_volume(0.62);
+            }
+            h.mouse(w as f32 / 2.0, 200.0);
+            h.advance(200);
+            ui.set_chip_text(chip.into());
+            h.shot(&format!("bar-{w}-{}", if chip == "Normal" { "normal" } else { "long" }));
+        }
+    }
+    h.resize(1920, 1080);
+    let (x0, x1, y) = volume_slider(h.size);
+    h.mouse((x0 + x1) / 2.0, y);
+    h.advance(250);
+    h.shot("bar-hover");
+    if let Some(pb) = crate::player::get() {
+        pb.borrow_mut().set_volume(start);
+    }
+}
+
+/// Light mode: the settings page, the switches it holds off, the full screen and the result of a measurement.
+fn light_set(h: &mut Harness, ui: &crate::MainWindow) {
+    let check = |what: &str, ok: bool| println!("light {what}: {}", if ok { "OK" } else { "MISMATCH" });
+    let was_bg = ui.get_bg_vis();
+    if !was_bg {
+        crate::visual::toggle_bg();
+    }
+    let page = |h: &mut Harness, p: i32, name: &str| {
+        ui.set_settings_page(p);
+        ui.set_settings_open(true);
+        h.advance(600);
+        h.shot(name);
+    };
+    page(h, 2, "light-settings-off");
+    ui.invoke_out_light(true);
+    h.advance(300);
+    check("background off", !ui.get_bg_vis());
+    page(h, 2, "light-settings-on");
+    page(h, 0, "light-playback");
+    ui.set_settings_open(false);
+    h.advance(300);
+    h.shot("light-library");
+    crate::visual::toggle_bg();
+    h.advance(100);
+    check("the visualizer stays off", !ui.get_bg_vis());
+    crate::fullscreen::toggle(false);
+    h.advance(600);
+    let angle = ui.global::<crate::Deck>().get_disc_angle();
+    h.settle(300);
+    check("the disc stands still", ui.global::<crate::Deck>().get_disc_angle() == angle);
+    h.shot("light-full-screen");
+    crate::fullscreen::toggle(false);
+    ui.invoke_out_light(false);
+    h.advance(300);
+    check("off gives the background back", ui.get_bg_vis());
+    if !was_bg {
+        crate::visual::toggle_bg();
+    }
+    crate::fullscreen::toggle(false);
+    for _ in 0..30 {
+        h.settle(40);
+    }
+    h.shot("light-off-full-screen");
+    crate::fullscreen::toggle(false);
+    crate::dialogs::confirm(
+        "How smoothly TVIMP runs",
+        "The full screen visualizer is what this computer has trouble with.\n\nScrolling the list: 59 of 60 frames a second\nFull screen, visualizer: 24 of 60 frames a second, not smooth\nFull screen, disc only: 57 of 60 frames a second",
+        "Turn on light mode",
+        false,
+        || {},
+    );
+    h.advance(500);
+    h.shot("light-result");
+    ui.invoke_dlg_cancel();
+    h.advance(300);
+}
+
+/// The graph of the Dynamics card: a track with quiet and loud parts (the quietest one of the folder), as it is and
+/// with the dynamics on.
+fn graph_set(h: &mut Harness, ui: &crate::MainWindow, app: &Rc<RefCell<crate::ui::App>>) {
+    let base = crate::sound::state();
+    let quiet = {
+        let a = app.borrow();
+        let lib = a.scanner.shared.lib.read().unwrap();
+        let mut v: Vec<usize> = a.view_tracks.iter().copied().filter(|t| lib.tracks.get(*t).is_some_and(|t| t.lufs.is_some() && t.duration.unwrap_or(0.0) > 60.0)).collect();
+        v.sort_by(|a, b| lib.tracks[*a].lufs.partial_cmp(&lib.tracks[*b].lufs).unwrap());
+        v
+    };
+    let u = ui.global::<crate::ToneUi>();
+    crate::fullscreen::toggle(true);
+    h.advance(300);
+    println!("graph waits for the card: {}", if u.get_dyn_before().is_empty() && u.get_dyn_state().is_empty() { "OK" } else { "MISMATCH" });
+    ui.set_fs_scroll_target(1300.0);
+    ui.set_fs_scroll_pos(1300.0);
+    h.advance(300);
+    h.shot("graph-first");
+    if let Some(pb) = crate::player::get() {
+        pb.borrow_mut().preview(quiet, 0);
+    }
+    crate::tone_ui::show();
+    h.advance(50);
+    h.shot("graph-reading");
+    for _ in 0..200 {
+        h.advance(50);
+        if !u.get_dyn_before().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ui.set_position(0.42);
+    h.shot("graph-off");
+    let plain = u.get_dyn_after().is_empty() && !u.get_dyn_before().is_empty();
+    println!("graph of the track: {}", if plain { "OK" } else { "MISMATCH" });
+    for (name, v) in [
+        ("graph-leveler", serde_json::json!({ "leveler": { "on": true, "strength": 90, "range": 14 } })),
+        ("graph-both", serde_json::json!({ "leveler": { "on": true }, "compressor": { "on": true } })),
+        ("graph-compressor", serde_json::json!({ "leveler": { "on": false }, "compressor": { "on": true } })),
+    ] {
+        let old = u.get_dyn_after();
+        if let Some(st) = crate::sound::state().and_then(|s| s.patched(&v, &crate::sound::profiles().0).ok()) {
+            crate::sound::apply_state(&st);
+        }
+        for _ in 0..100 {
+            h.advance(20);
+            if u.get_dyn_after() != old {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("{name}: {}  {}", u.get_dyn_note(), if u.get_dyn_after() != old { "OK" } else { "MISMATCH" });
+        for w in [1920, 1100] {
+            h.resize(w, 1080);
+            h.advance(300);
+            h.shot(&format!("{name}-{w}"));
+        }
+        h.resize(1920, 1080);
+        h.advance(100);
+    }
+    // under the mouse: the time and both values; a click plays from there
+    h.mouse(1500.0, 290.0);
+    h.advance(100);
+    h.shot("graph-hover");
+    crate::fullscreen::toggle(false);
+    if let Some(b) = base {
+        crate::sound::apply_state(&b);
+    }
+    h.advance(1000);
+}
+
+/// Bit-perfect output says over the sound column that nothing there is heard, and offers Normal.
+fn mode_set(h: &mut Harness, ui: &crate::MainWindow) {
+    let check = |what: &str, ok: bool| println!("mode {what}: {}", if ok { "OK" } else { "MISMATCH" });
+    let deck = ui.global::<crate::Deck>();
+    // as at a real start: a sound.json left from before is taken now, not later over the test's settings
+    crate::sound_file::start();
+    let base = crate::sound::state();
+    ui.invoke_set_bit_perfect(false);
+    crate::fullscreen::toggle(true);
+    check("no notice with Normal output", !deck.get_bit_perfect_mode());
+    let v = serde_json::json!({ "leveler": { "on": true, "strength": 60, "range": 14 } });
+    if let Some(st) = crate::sound::state().and_then(|s| s.patched(&v, &crate::sound::profiles().0).ok()) {
+        crate::sound::apply_state(&st);
+    }
+    ui.invoke_set_bit_perfect(true);
+    h.advance(300);
+    check("the column knows Bit-perfect", deck.get_bit_perfect_mode() && ui.get_bit_perfect());
+    h.shot("mode-top");
+    ui.set_fs_scroll_target(1400.0);
+    ui.set_fs_scroll_pos(1400.0);
+    let u = ui.global::<crate::ToneUi>();
+    for _ in 0..200 {
+        h.advance(50);
+        if !u.get_dyn_after().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    check("the graph shows what it would do", !u.get_dyn_after().is_empty());
+    for (w, hh) in [(1920, 1080), (1366, 768), (1100, 680)] {
+        h.resize(w, hh);
+        h.advance(300);
+        h.shot(&format!("mode-{w}"));
+    }
+    h.resize(1920, 1080);
+    h.advance(300);
+    h.click(1790.0, 118.0, PointerEventButton::Left);
+    h.advance(300);
+    check("the button switches to Normal", !deck.get_bit_perfect_mode() && !crate::output::bit_perfect());
+    h.shot("mode-normal");
+    check("the leveler stays on", crate::sound::tone_now().lev_on && u.get_lev_on());
+    crate::fullscreen::toggle(false);
+    if let Some(b) = base {
+        crate::sound::apply_state(&b);
+    }
+    h.advance(500);
+}
+
+/// The full screen's sound column: preamp, headphone profiles and dynamics, empty and in use.
+fn tone_set(h: &mut Harness, ui: &crate::MainWindow) {
+    crate::sound_file::start();
+    let dir = crate::tone::profiles_dir();
+    let base = crate::sound::state();
+    crate::fullscreen::toggle(true);
+    let shot = |h: &mut Harness, name: &str, scroll: f32| {
+        ui.set_fs_scroll_target(scroll);
+        ui.set_fs_scroll_pos(scroll);
+        h.advance(500);
+        h.shot(name);
+    };
+    shot(h, "tone-empty", 520.0);
+    for (id, text) in [
+        ("softer-treble", r#"{"name":"Softer treble","filters":[{"type":"peak","freq":7500,"gain":-4,"q":3}]}"#),
+        ("studio-set", r#"{"name":"Studio set","note":"A made-up profile for the pictures.","filters":[{"type":"low_shelf","freq":105,"gain":4.5,"q":0.7},{"freq":1900,"gain":2,"q":1.5},{"freq":3200,"gain":-1.5,"q":3},{"freq":7500,"gain":-6,"q":3},{"type":"high_shelf","freq":10000,"gain":2.5,"q":0.7,"on":false},{"type":"low_cut","freq":18,"q":0.71}]}"#),
+        ("long", r#"{"name":"A profile with quite a long name from a database","preamp":-6.2,"filters":[{"freq":100,"gain":3}]}"#),
+        ("in-ears", r#"{"name":"In-ears","filters":[]}"#),
+    ] {
+        let _ = std::fs::write(dir.join(format!("{id}.json")), text);
+    }
+    crate::sound::reload_profiles();
+    let v = serde_json::json!({ "headphones": { "on": true, "profile": "Studio set" }, "leveler": { "on": true }, "compressor": { "on": true },
+        "eq": { "bands": [{ "type": "low_shelf", "freq": 90, "gain": 3 }] } });
+    let st = crate::sound::state().and_then(|s| s.patched(&v, &crate::sound::profiles().0).ok());
+    if let Some(st) = &st {
+        crate::sound::apply_state(st);
+    }
+    ui.global::<crate::ToneUi>().set_hp_edit(true);
+    for (w, hh) in [(1920, 1080), (1366, 768), (1100, 680)] {
+        h.resize(w, hh);
+        for (i, s) in [330.0, 900.0, 1500.0].into_iter().enumerate() {
+            shot(h, &format!("tone-{w}-{i}"), s);
+        }
+    }
+    h.resize(1920, 1080);
+    // the table under the mouse and the keyboard: type a frequency, wheel a gain, switch a filter, pick a shape
+    shot(h, "tone-before-edit", 900.0);
+    let row = |i: usize| crate::sound::profiles().0.iter().find(|p| p.id == "studio-set").map(|p| p.filters[i]).unwrap();
+    let check = |what: &str, ok: bool| println!("tone {what}: {}", if ok { "OK" } else { "MISMATCH" });
+    let y = |i: f32| 628.0 + 36.0 * i;
+    h.click(1345.0, y(3.0), PointerEventButton::Left);
+    h.advance(50);
+    h.key("7");
+    h.key(",");
+    h.key("8");
+    h.key("k");
+    h.shot("tone-typing");
+    h.key("\n");
+    h.advance(100);
+    check("typed 7,8k", row(3).freq == 7800.0);
+    h.window.dispatch_event(WindowEvent::PointerScrolled { position: LogicalPosition::new(1535.0, y(3.0)), delta_x: 0.0, delta_y: 120.0 });
+    h.advance(50);
+    check("wheel on the gain", row(3).gain == -5.5);
+    h.click(1090.0, y(4.0), PointerEventButton::Left);
+    h.advance(50);
+    check("filter switched on", row(4).on);
+    h.click(1180.0, y(1.0), PointerEventButton::Left);
+    h.advance(300);
+    h.shot("tone-shape-menu");
+    h.key("\u{1b}");
+    h.advance(200);
+    check("Escape closes only the menu", ui.get_fs_open() && !ui.global::<crate::Deck>().get_eq_menu_open());
+    ui.global::<crate::Deck>().invoke_eq_menu_pick(5);
+    h.advance(100);
+    check("shape from the menu", row(1).kind == tvimp_audio::dsp::EqKind::Notch);
+    h.advance(1000);
+    let on_disk = std::fs::read_to_string(dir.join("studio-set.json")).unwrap_or_default();
+    check("the file has the edits", on_disk.contains("7800") && on_disk.contains("notch"));
+    // the preamp slider and Auto
+    h.click(1833.0, 291.0, PointerEventButton::Left);
+    h.advance(100);
+    check("auto preamp", crate::sound::tone_now().preamp_auto);
+    h.shot("tone-auto");
+    h.click(1310.0, 330.0, PointerEventButton::Left);
+    h.advance(100);
+    let t = crate::sound::tone_now();
+    check("preamp by the slider", !t.preamp_auto && (t.preamp_db + 14.0).abs() < 0.5);
+    crate::fullscreen::toggle(false);
+    if let Some(b) = base {
+        crate::sound::apply_state(&b);
+    }
+    h.advance(1000);
 }
 
 pub fn run(out: &Path) {
@@ -186,6 +504,28 @@ pub fn run(out: &Path) {
     }
     if folder.is_some() {
         h.settle(800);
+    }
+
+    // only one set of shots (a quick look at what changed): TVIMP_SNAP_SET=bar
+    if let Ok(set) = std::env::var("TVIMP_SNAP_SET") {
+        if let Some(pb) = crate::player::get() {
+            let tracks = app.borrow().view_tracks.clone();
+            pb.borrow_mut().preview(tracks, 3);
+        }
+        h.settle(600);
+        for name in set.split(',') {
+            match name {
+                "bar" => bar_set(&mut h, &ui, &app),
+                "tone" => tone_set(&mut h, &ui),
+                "mode" => mode_set(&mut h, &ui),
+                "light" => light_set(&mut h, &ui),
+                "graph" => graph_set(&mut h, &ui, &app),
+                other => println!("no such set: {other}"),
+            }
+        }
+        drop(app);
+        crate::player::shutdown();
+        return;
     }
 
     h.shot("01-folder-cards");
@@ -251,16 +591,17 @@ pub fn run(out: &Path) {
     h.mouse(1000.0, 600.0);
     h.advance(200);
     // the volume: knob on hover
-    h.mouse(1840.0, 1033.0);
+    let (vol_x0, vol_x1, vol_y) = volume_slider(h.size);
+    h.mouse((vol_x0 + vol_x1) / 2.0, vol_y);
     h.advance(250);
     h.shot("04g-volume-hover");
     // the volume: a click near the right end of the slider must raise it, the wheel must move it
     {
         let before = app.borrow().cfg.volume;
-        h.click(1890.0, 1033.0, PointerEventButton::Left);
+        h.click(vol_x1 - 5.0, vol_y, PointerEventButton::Left);
         h.advance(100);
         let after_click = app.borrow().cfg.volume;
-        h.window.dispatch_event(WindowEvent::PointerScrolled { position: LogicalPosition::new(1840.0, 1033.0), delta_x: 0.0, delta_y: -120.0 });
+        h.window.dispatch_event(WindowEvent::PointerScrolled { position: LogicalPosition::new((vol_x0 + vol_x1) / 2.0, vol_y), delta_x: 0.0, delta_y: -120.0 });
         h.advance(100);
         let after_wheel = app.borrow().cfg.volume;
         let eff = crate::player::get().map(|p| p.borrow().effective_params().volume).unwrap_or(-1.0);
@@ -928,7 +1269,7 @@ pub fn run_live(out: &Path) {
     crate::scroll::install(&ui);
     // the background visualizer on, without music (TVIMP_SNAP_BGVIS=1)
     if std::env::var_os("TVIMP_SNAP_BGVIS").is_some() {
-        crate::fullscreen::FORCE_BG.store(true, std::sync::atomic::Ordering::Release);
+        crate::fullscreen::FORCE.store(true, std::sync::atomic::Ordering::Release);
         if !ui.get_bg_vis() {
             crate::visual::toggle_bg();
         }

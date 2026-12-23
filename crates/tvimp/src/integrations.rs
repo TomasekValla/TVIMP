@@ -60,7 +60,6 @@ pub fn track_changed(_t: usize, track: &Track) {
         cover_url: None,
     };
     NOW.with(|c| *c.borrow_mut() = Some(n.clone()));
-    #[cfg(windows)]
     crate::media::track(
         n.title.clone(),
         n.artist.clone(),
@@ -68,7 +67,6 @@ pub fn track_changed(_t: usize, track: &Track) {
         track.cover.as_deref().map(crate::library::cover::thumb_path),
         n.duration,
     );
-    #[cfg(windows)]
     crate::desktop::now_playing(Some(if n.artist.is_empty() { n.title.clone() } else { format!("{} - {}", n.title, n.artist) }), true);
     discord_show(Some(&n));
     discord_cover(&n);
@@ -103,7 +101,6 @@ pub fn timeline(pos: f64, dur: f64, playing: bool) {
         }
         None
     });
-    #[cfg(windows)]
     {
         crate::desktop::now_playing(None, playing);
         crate::media::state(playing, pos, dur);
@@ -220,6 +217,7 @@ impl Pipe {
         #[cfg(unix)]
         {
             let base = std::env::var("XDG_RUNTIME_DIR").or_else(|_| std::env::var("TMPDIR")).unwrap_or_else(|_| "/tmp".into());
+            let base = &base;
             let dirs = ["", "app/com.discordapp.Discord/", "snap.discord/", ".flatpak/dev.vencord.Vesktop/xdg-run/"];
             dirs.iter()
                 .flat_map(|d| (0..10).map(move |i| format!("{base}/{d}discord-ipc-{i}")))

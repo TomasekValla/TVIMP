@@ -76,36 +76,81 @@ impl Sink {
     }
 }
 
-pub fn analyze(path: &Path, rate: Option<u32>, channels: Option<u16>) -> Result<Analysis, String> {
-    match analyze_builtin(path) {
+/// Takes the decoded samples of a whole file.
+pub trait Samples {
+    /// The format, before the first samples (again when a broken file is started over with ffmpeg).
+    fn start(&mut self, rate: u32, channels: u16, seconds: Option<f64>);
+    /// Interleaved, left-justified i32 samples. False: stop, nobody needs the rest.
+    fn push(&mut self, buf: &[i32]) -> bool;
+    /// Enough was read to use a file that breaks off in the middle.
+    fn enough(&self) -> bool;
+}
+
+struct Reader<'a> {
+    sink: Option<Sink>,
+    stop: &'a dyn Fn() -> bool,
+    stopped: bool,
+}
+
+impl Samples for Reader<'_> {
+    fn start(&mut self, rate: u32, channels: u16, _: Option<f64>) {
+        self.sink = Some(Sink::new(rate, channels));
+    }
+    fn push(&mut self, buf: &[i32]) -> bool {
+        if let Some(s) = &mut self.sink {
+            s.push(buf);
+        }
+        self.stopped = (self.stop)();
+        !self.stopped
+    }
+    fn enough(&self) -> bool {
+        self.sink.as_ref().is_some_and(|s| s.mono.len() >= BPM_RATE as usize * 3)
+    }
+}
+
+/// `stop`: asked all the time while the file is read; true ends it early, without a result (`None`).
+pub fn analyze(path: &Path, rate: Option<u32>, channels: Option<u16>, stop: &dyn Fn() -> bool) -> Result<Option<Analysis>, String> {
+    let mut r = Reader { sink: None, stop, stopped: false };
+    let complete = decode_all(path, rate, channels, &mut r)?;
+    if r.stopped {
+        return Ok(None);
+    }
+    Ok(Some(r.sink.ok_or("nothing decoded")?.finish(complete)))
+}
+
+/// Decodes a file with the built-in decoder, or with ffmpeg when that cannot read it (`rate` and `channels`: its
+/// format, known from the scan). True: to its very end.
+pub fn decode_all(path: &Path, rate: Option<u32>, channels: Option<u16>, to: &mut impl Samples) -> Result<bool, String> {
+    match decode_builtin(path, to) {
         Ok(a) => Ok(a),
         Err(e) => match (rate, channels) {
-            (Some(r), Some(c)) => analyze_ffmpeg(path, r, c).map_err(|e2| format!("{e}; ffmpeg: {e2}")),
+            (Some(r), Some(c)) => decode_ffmpeg(path, r, c, to).map_err(|e2| format!("{e}; ffmpeg: {e2}")),
             _ => Err(e),
         },
     }
 }
 
-fn analyze_builtin(path: &Path) -> Result<Analysis, String> {
+fn decode_builtin(path: &Path, to: &mut impl Samples) -> Result<bool, String> {
     let mut dec = tvimp_audio::decode::Decoder::open_path(path).map_err(|e| e.to_string())?;
     let info = dec.info().clone();
-    let mut sink = Sink::new(info.rate, info.channels);
+    to.start(info.rate, info.channels, dec.total_frames().map(|n| n as f64 / info.rate.max(1) as f64));
     let mut buf = Vec::new();
-    let complete = loop {
+    loop {
         buf.clear();
         match dec.next(&mut buf) {
-            Ok(true) => sink.push(&buf),
-            Ok(false) => break true,
-            Err(_) => break false,
+            Ok(true) => {
+                if !to.push(&buf) {
+                    return Ok(false);
+                }
+            }
+            Ok(false) => return Ok(true),
+            Err(_) if to.enough() => return Ok(false),
+            Err(_) => return Err("decoding failed".into()),
         }
-    };
-    if !complete && sink.mono.len() < BPM_RATE as usize * 3 {
-        return Err("decoding failed".into());
     }
-    Ok(sink.finish(complete))
 }
 
-fn analyze_ffmpeg(path: &Path, rate: u32, channels: u16) -> Result<Analysis, String> {
+fn decode_ffmpeg(path: &Path, rate: u32, channels: u16, to: &mut impl Samples) -> Result<bool, String> {
     let exe = crate::sys::ffmpeg().ok_or("ffmpeg not found")?;
     let ch = channels.clamp(1, 8);
     let mut cmd = crate::sys::quiet(exe);
@@ -116,7 +161,7 @@ fn analyze_ffmpeg(path: &Path, rate: u32, channels: u16) -> Result<Analysis, Str
         .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let mut out = child.stdout.take().ok_or("no pipe")?;
-    let mut sink = Sink::new(rate, ch);
+    to.start(rate, ch, None);
     let frame_bytes = 4 * ch as usize;
     let mut raw = vec![0u8; frame_bytes * 8192];
     let mut have = 0usize;
@@ -130,12 +175,15 @@ fn analyze_ffmpeg(path: &Path, rate: u32, channels: u16) -> Result<Analysis, Str
         let whole = have / frame_bytes * frame_bytes;
         samples.clear();
         samples.extend(raw[..whole].chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-        sink.push(&samples);
+        if !to.push(&samples) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
         raw.copy_within(whole..have, 0);
         have -= whole;
     }
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    Ok(sink.finish(ok))
+    Ok(child.wait().map(|s| s.success()).unwrap_or(false))
 }
 
 /// Tempo of a mono signal at `rate` Hz, 55-190 BPM (`bpmAnalyzer.js`: RMS envelope, half-wave rectified

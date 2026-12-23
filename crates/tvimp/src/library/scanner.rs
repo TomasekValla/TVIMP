@@ -23,25 +23,36 @@ struct Job {
     idx: usize,
     gen: u64,
     kind: Kind,
+    /// Also while the analysis gives way (the track that plays, and the next one).
+    now: bool,
 }
 
 #[derive(Default)]
 struct Queues {
+    now: VecDeque<Job>,
     urgent: VecDeque<Job>,
     probe: VecDeque<Job>,
     analyze: VecDeque<Job>,
 }
 
 impl Queues {
-    fn pop(&mut self) -> Option<Job> {
-        self.urgent.pop_front().or_else(|| self.probe.pop_front()).or_else(|| self.analyze.pop_front())
+    fn pop(&mut self, give_way: bool) -> Option<Job> {
+        if give_way {
+            return self.now.pop_front();
+        }
+        self.now.pop_front().or_else(|| self.urgent.pop_front()).or_else(|| self.probe.pop_front()).or_else(|| self.analyze.pop_front())
     }
     fn clear(&mut self) {
+        self.now.clear();
         self.urgent.clear();
         self.probe.clear();
         self.analyze.clear();
     }
 }
+
+/// Something moves on the full screen: the analysis waits. Processors with built-in graphics share their power between
+/// both, and even one busy core made the full screen drop frames (a low priority shares time, not power).
+pub static GIVE_WAY: AtomicBool = AtomicBool::new(false);
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -57,6 +68,8 @@ pub struct Shared {
     pub listing: AtomicUsize,
     pub listing_active: AtomicBool,
     folder_covers: FolderCovers,
+    /// When the last listing of the folders began.
+    listed_at: Mutex<Option<std::time::SystemTime>>,
     notify: Notify,
 }
 
@@ -83,6 +96,7 @@ impl Scanner {
             listing: AtomicUsize::new(0),
             listing_active: AtomicBool::new(false),
             folder_covers: FolderCovers::default(),
+            listed_at: Mutex::new(None),
             notify,
         });
         let workers = crate::sys::worker_count();
@@ -118,7 +132,25 @@ impl Scanner {
             if kind == Kind::Probe {
                 q.probe.retain(|j| j.idx != i);
             }
-            q.urgent.push_front(Job { idx: i, gen, kind });
+            q.urgent.push_front(Job { idx: i, gen, kind, now: false });
+        }
+        drop(q);
+        self.shared.cv.notify_all();
+    }
+
+    /// These tracks play now or next: their loudness is needed even while the analysis gives way.
+    pub fn need(&self, idxs: &[usize]) {
+        let lib = self.shared.lib.read().unwrap();
+        let mut q = self.shared.queues.lock().unwrap();
+        for &i in idxs {
+            let kind = match lib.tracks.get(i).map(|t| t.stage) {
+                Some(STAGE_LISTED) => Kind::Probe,
+                Some(STAGE_PROBED) => Kind::Analyze,
+                _ => continue,
+            };
+            if !q.now.iter().any(|j| j.idx == i) {
+                q.now.push_back(Job { idx: i, gen: lib.generation, kind, now: true });
+            }
         }
         drop(q);
         self.shared.cv.notify_all();
@@ -207,23 +239,22 @@ fn watch(sh: Arc<Shared>, ctl: Sender<Ctl>) {
         if roots.is_empty() {
             continue;
         }
+        let listed_at = *sh.listed_at.lock().unwrap();
         let mut changed = false;
         let mut seen: HashMap<PathBuf, Option<std::time::SystemTime>> = HashMap::with_capacity(folders.len());
         for p in folders {
             let now = stamp(&p);
             if let Some(before) = known.get(&p) {
                 changed |= *before != now;
+            } else {
+                // looked at for the first time: changed since the listing began, so the listing may have missed it
+                changed |= now.zip(listed_at).is_some_and(|(n, l)| n >= l);
             }
             seen.insert(p, now);
         }
-        // the first pass (or a fresh scan) only learns the times
-        let first = known.is_empty();
         // folders that vanished count as a change too
-        changed |= !first && known.keys().any(|p| !seen.contains_key(p));
+        changed |= known.keys().any(|p| !seen.contains_key(p));
         known = seen;
-        if first {
-            continue;
-        }
         if changed {
             dirty_since = Some(Instant::now());
             continue;
@@ -263,6 +294,7 @@ fn coordinator(sh: Arc<Shared>, rx: Receiver<Ctl>) {
                         known.insert(t.path.clone(), t.clone());
                     }
                 }
+                *sh.listed_at.lock().unwrap() = Some(std::time::SystemTime::now());
                 list_and_queue(&sh, roots, &known);
                 cache = Some(HashMap::new());
             }
@@ -328,8 +360,8 @@ fn list_and_queue(sh: &Arc<Shared>, roots: Vec<PathBuf>, known: &HashMap<String,
         q.clear();
         for (i, t) in lib.tracks.iter().enumerate() {
             match t.stage {
-                STAGE_LISTED => q.probe.push_back(Job { idx: i, gen, kind: Kind::Probe }),
-                STAGE_PROBED => q.analyze.push_back(Job { idx: i, gen, kind: Kind::Analyze }),
+                STAGE_LISTED => q.probe.push_back(Job { idx: i, gen, kind: Kind::Probe, now: false }),
+                STAGE_PROBED => q.analyze.push_back(Job { idx: i, gen, kind: Kind::Analyze, now: false }),
                 _ => {}
             }
         }
@@ -374,7 +406,7 @@ fn worker(sh: Arc<Shared>) {
                     return;
                 }
                 if !sh.paused.load(Ordering::Acquire) {
-                    if let Some(j) = q.pop() {
+                    if let Some(j) = q.pop(GIVE_WAY.load(Ordering::Acquire)) {
                         break j;
                     }
                 }
@@ -397,22 +429,32 @@ fn worker(sh: Arc<Shared>) {
         }
         sh.busy.fetch_add(1, Ordering::AcqRel);
         let updated = match job.kind {
-            Kind::Probe => probe(&sh, track),
-            Kind::Analyze => analyze(track),
+            Kind::Probe => Some(probe(&sh, track)),
+            Kind::Analyze => analyze(track, job.now),
         };
         sh.busy.fetch_sub(1, Ordering::AcqRel);
+        let Some(updated) = updated else {
+            // it gave way in the middle: first in line later
+            sh.queues.lock().unwrap().analyze.push_front(job);
+            continue;
+        };
         let mut next = None;
         {
             let mut lib = sh.lib.write().unwrap();
             if lib.generation == job.gen {
                 if updated.stage == STAGE_PROBED {
-                    next = Some(Job { idx: job.idx, gen: job.gen, kind: Kind::Analyze });
+                    next = Some(Job { idx: job.idx, gen: job.gen, kind: Kind::Analyze, now: job.now });
                 }
                 lib.update_track(job.idx, updated);
             }
         }
         if let Some(n) = next {
-            sh.queues.lock().unwrap().analyze.push_back(n);
+            let mut q = sh.queues.lock().unwrap();
+            if n.now {
+                q.now.push_back(n);
+            } else {
+                q.analyze.push_back(n);
+            }
         }
         (sh.notify)();
     }
@@ -439,14 +481,54 @@ fn probe(sh: &Shared, mut t: Track) -> Track {
     t
 }
 
-fn analyze(mut t: Track) -> Track {
-    match super::analyze::analyze(Path::new(&t.path), t.rate, t.channels) {
-        Ok(a) => {
+/// `None`: it stopped in the middle, because the analysis gives way (never when the track is needed `now`).
+fn analyze(mut t: Track, now: bool) -> Option<Track> {
+    match super::analyze::analyze(Path::new(&t.path), t.rate, t.channels, &|| !now && GIVE_WAY.load(Ordering::Acquire)) {
+        Ok(None) => return None,
+        Ok(Some(a)) => {
             t.lufs = a.lufs;
             t.bpm = a.bpm;
         }
         Err(e) => t.error = Some(e),
     }
     t.stage = STAGE_ANALYZED;
-    t
+    Some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_playing_tracks_are_read_while_it_gives_way() {
+        let job = |idx, now| Job { idx, gen: 0, kind: Kind::Analyze, now };
+        let mut q = Queues::default();
+        q.urgent.push_back(job(1, false));
+        q.analyze.push_back(job(2, false));
+        q.now.push_back(job(3, true));
+        assert_eq!(q.pop(true).map(|j| j.idx), Some(3));
+        assert!(q.pop(true).is_none(), "the rest waits");
+        assert_eq!((q.pop(false).map(|j| j.idx), q.pop(false).map(|j| j.idx)), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn an_analysis_stops_in_the_middle_without_a_result() {
+        // 20 s of a quiet 16-bit mono tone
+        let samples: Vec<u8> = (0..160_000).flat_map(|i| (((i as f64 * 0.3).sin() * 8000.0) as i16).to_le_bytes()).collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        let file = std::env::temp_dir().join(format!("tvimp-give-way-{}.wav", std::process::id()));
+        std::fs::write(&file, wav).unwrap();
+        let read = |stop: &dyn Fn() -> bool| super::super::analyze::analyze(&file, None, None, stop);
+        let (stopped, whole) = (read(&|| true), read(&|| false));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(stopped, Ok(None));
+        assert!(whole.unwrap().unwrap().lufs.is_some());
+    }
 }

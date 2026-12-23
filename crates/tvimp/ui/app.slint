@@ -6,6 +6,7 @@ import { ListView } from "std-widgets.slint";
 import { Icons } from "icons.slint";
 import { PlayState, Bench, WheelLatch, EqBars, Ico, IconBtn, CtrlBtn, RoundBtn, PlayBtn, BrandFill, Btn, Badge, Cover, Slider, Marquee, Tip, Switch, Art, Fmt, Shapes } from "widgets.slint";
 import { TrackItem, RowSlot, Pane, PaneShape, SubItem, ChipSection, TrackCard, TrackRow, SubChip, WrapBadges } from "library.slint";
+import { ToneUi, HpFilter, HpChip, HpLine, ToneNum, PreampCard, HeadphonesCard, DynamicsCard, ModeNotice } from "tone.slint";
 import { Deck, SoundRack, EqCard, EqShapeMenu, KnobData, PresetChip, PresetLine, EqTick, EqCurve, EqPoint, EqCol, EqMenuItem } from "deck.slint";
 
 // "Properties and tags": an editable tag and a line of file details
@@ -13,7 +14,7 @@ export struct PropField { key: string, label: string, value: string, hint: strin
 export struct PropInfo { label: string, value: string }
 
 export { MiniPlayer } from "mini.slint";
-export { Bench, WheelLatch, TrackItem, RowSlot, Pane, PaneShape, SubItem, ChipSection, Theme, Icons, Art, Shapes, Deck, KnobData, PresetChip, PresetLine, EqTick, EqCurve, EqPoint, EqCol, EqMenuItem }
+export { PlayState, ToneUi, HpFilter, HpChip, HpLine, ToneNum, Bench, WheelLatch, TrackItem, RowSlot, Pane, PaneShape, SubItem, ChipSection, Theme, Icons, Art, Shapes, Deck, KnobData, PresetChip, PresetLine, EqTick, EqCurve, EqPoint, EqCol, EqMenuItem }
 
 export struct TreeRow {
     folder: int,
@@ -183,7 +184,6 @@ component NavItem inherits Rectangle {
     in property <string> key;
     in property <bool> on;
     callback clicked();
-    height: 38px;
     border-radius: 10px;
     background: on ? #ffffff0d : (ta.has-hover ? #ffffff08 : transparent);
     animate background { duration: Motion.fast; }
@@ -632,6 +632,55 @@ component QfPill inherits Rectangle {
     qp-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
+// The main volume: speaker (mute), slider, percent. The wheel works on all of it: 2 % a notch, 1 % with Shift.
+component VolumeBar inherits Rectangle {
+    in property <float> volume;
+    in property <bool> muted;
+    callback set(float);
+    callback toggle-mute();
+    height: 30px;
+    vb-wheel := TouchArea {
+        scroll-event(e) => {
+            if e.delta-y == 0 && e.delta-x == 0 { return reject; }
+            // Shift turns the wheel sideways on some systems
+            root.set(clamp(root.volume + (e.delta-y + e.delta-x > 0 ? 1 : -1) * (e.modifiers.shift ? 0.01 : 0.02), 0, 1));
+            return accept;
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            IconBtn {
+                size: 30px;
+                icon-size: 18px;
+                boxed: false;
+                icon: root.muted || root.volume == 0 ? Icons.volume-x : root.volume < 0.5 ? Icons.volume-1 : Icons.volume-2;
+                on: root.muted;
+                tip: root.muted ? "Unmute (M)" : "Mute (M)";
+                clicked => { root.toggle-mute(); }
+            }
+        }
+        vb-s := Slider {
+            horizontal-stretch: 1;
+            height: 30px;
+            bar: 5px;
+            value: root.muted ? 0 : root.volume;
+            moved(v) => { root.set(v); }
+            committed(v) => { root.set(v); }
+        }
+        Text {
+            width: 40px;
+            text: root.muted ? "Muted" : round(root.volume * 100) + " %";
+            font-size: 12px;
+            font-weight: 600;
+            color: vb-s.dragging || vb-wheel.has-hover ? Theme.text : Theme.dim;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
 component QfHead inherits Text {
     font-family: Theme.head;
     font-size: 11px;
@@ -789,7 +838,7 @@ export component MainWindow inherits Window {
     in property <string> norm-text;
     in property <string> chip-text: "Bit-perfect";
     in property <[OutputDevice]> devices;
-    in property <bool> bit-perfect: true;
+    in-out property <bool> bit-perfect <=> Deck.bit-perfect-mode;
     in-out property <bool> output-open;
     callback open-output();
     callback pick-device(int);
@@ -838,6 +887,8 @@ export component MainWindow inherits Window {
     in-out property <length> fs-scroll-target;
     // stepped by src/scroll.rs like the library list
     in-out property <length> fs-scroll-pos;
+    // the height of the Bit-perfect notice over the sound column
+    property <length> fs-notice: 70px;
     changed fs-scroll-target => { root.scroll-kick(); }
     callback close-fullscreen();
     callback stop();
@@ -872,10 +923,14 @@ export component MainWindow inherits Window {
     callback remove-root-at(int);
     callback rescan-library();
     callback out-still-cover(bool);
+    callback out-light(bool);
+    callback measure-smoothness();
     callback open-link(string);
     // system: the default player, Explorer's menu, the tray, staying on top
     in property <bool> explorer-menu-on;
     in property <bool> close-to-tray;
+    // a few settings are called differently there
+    in property <bool> on-linux;
     in property <bool> on-top;
     in property <bool> is-default-player;
     callback sys-make-default();
@@ -1034,13 +1089,20 @@ export component MainWindow inherits Window {
     changed width => { root.win-w = self.width; }
     changed height => { root.win-h = self.height; }
     property <length> side-w: root.win-w >= 1500px ? 300px : 248px;
+    // low windows: a tighter menu, so the folders keep some room
+    property <length> nav-h: root.win-h >= 900px ? 38px : root.win-h >= 780px ? 33px : 28px;
+    // the most the pinned folders and the playlists take each before they scroll
+    property <length> side-list-max: max(64px, root.win-h * 0.2);
     property <length> right-w: root.win-w >= 1680px ? 400px : root.win-w >= 1360px ? 330px : 0px;
-    property <length> bar-side-w: min(450px, root.win-w * 0.27);
+    property <length> bar-side-w: min(470px, root.win-w * 0.27);
     property <length> cover-size: max(120px, min(root.right-w - 44px, (root.win-h - 92px) * 0.42));
     // the centre's width, copied only when it really changes: read straight from the layout, every relayout of the
     // window (a new page title, the folder tree) marked it changed, and every card on screen was drawn again (15 ms)
     property <length> center-w-now: mid.width - 56px;
     property <length> center-w: 0px;
+    // the hero's buttons without their words, so the row fits
+    property <bool> hero-short: center-w < (wrapped-period >= 0 ? 1080px : artist-tab >= 0 ? 960px : 860px);
+    property <bool> hero-tiny: center-w < 640px;
     changed center-w-now => {
         if root.center-w != root.center-w-now {
             root.center-w = root.center-w-now;
@@ -1132,6 +1194,10 @@ export component MainWindow inherits Window {
                 root.auto-list = -1;
                 return accept;
             }
+            if e.text == Key.Escape && Deck.eq-menu-open {
+                Deck.eq-menu-open = false;
+                return accept;
+            }
             // Escape closes what is on top: a box above the player bar, then the settings
             if e.text == Key.Escape && (root.qf-open || root.norm-open || root.rack-open) {
                 root.qf-open = false;
@@ -1149,8 +1215,13 @@ export component MainWindow inherits Window {
     }
 
     VerticalLayout {
+        // everything above the player bar, in a box that asks for no height of its own: whatever the panels want, the
+        // bar with the volume stays in the window
+        Rectangle {
+        vertical-stretch: 1;
+        min-height: 0px;
+        clip: true;
         HorizontalLayout {
-            vertical-stretch: 1;
             // ================= sidebar
             Rectangle {
                 width: root.side-w;
@@ -1174,32 +1245,48 @@ export component MainWindow inherits Window {
                         }
                         Text { text: "TVIMP"; font-family: Theme.head; font-size: 21px; font-weight: 700; letter-spacing: 1.7px; color: Theme.text; vertical-alignment: center; }
                     }
+                    // the menu and the lists; when a low window has no room for all of them, the wheel scrolls them together
+                    side-flick := Flickable {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        interactive: false;
+                        viewport-width: self.width;
+                        viewport-height: max(self.height, side-col.preferred-height);
+                    side-col := VerticalLayout {
+                        width: side-flick.width;
+                        height: side-flick.viewport-height;
                     VerticalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
                         spacing: 2px;
-                        NavItem { text: "Home"; icon: Icons.headphones; key: "Ctrl 0"; on: root.nav-active == 7; clicked => { root.nav(7); } }
-                        NavItem { text: "Library"; icon: Icons.library; key: "Ctrl 1"; on: root.nav-active == 1; clicked => { root.nav(1); } }
-                        NavItem { text: "Queue"; icon: Icons.list-music; key: "Ctrl 2"; on: root.nav-active == 2; clicked => { root.nav(2); } }
-                        NavItem { text: "Albums"; icon: Icons.disc-3; key: "Ctrl 3"; on: root.nav-active == 3; clicked => { root.nav(3); } }
-                        NavItem { text: "Artists"; icon: Icons.user-round; key: "Ctrl 4"; on: root.nav-active == 4; clicked => { root.nav(4); } }
-                        NavItem { text: "Smart lists"; icon: Icons.sparkles; key: "Ctrl 5"; on: root.nav-active == 5; clicked => { root.nav(5); } }
-                        NavItem { text: "Wrapped"; icon: Icons.history; key: "Ctrl 6"; on: root.nav-active == 6; clicked => { root.nav(6); } }
-                        NavItem { text: "Sound"; icon: Icons.sliders-horizontal; key: "E"; clicked => { root.open-fullscreen(); } }
-                        NavItem { text: "Shortcuts"; icon: Icons.keyboard; key: "?"; clicked => { root.open-shortcuts(); } }
-                        NavItem { text: "Settings"; icon: Icons.settings; key: "Ctrl ,"; on: root.settings-open && root.settings-page != 3; clicked => { root.open-settings(); } }
+                        NavItem { height: root.nav-h; text: "Home"; icon: Icons.headphones; key: "Ctrl 0"; on: root.nav-active == 7; clicked => { root.nav(7); } }
+                        NavItem { height: root.nav-h; text: "Library"; icon: Icons.library; key: "Ctrl 1"; on: root.nav-active == 1; clicked => { root.nav(1); } }
+                        NavItem { height: root.nav-h; text: "Queue"; icon: Icons.list-music; key: "Ctrl 2"; on: root.nav-active == 2; clicked => { root.nav(2); } }
+                        NavItem { height: root.nav-h; text: "Albums"; icon: Icons.disc-3; key: "Ctrl 3"; on: root.nav-active == 3; clicked => { root.nav(3); } }
+                        NavItem { height: root.nav-h; text: "Artists"; icon: Icons.user-round; key: "Ctrl 4"; on: root.nav-active == 4; clicked => { root.nav(4); } }
+                        NavItem { height: root.nav-h; text: "Smart lists"; icon: Icons.sparkles; key: "Ctrl 5"; on: root.nav-active == 5; clicked => { root.nav(5); } }
+                        NavItem { height: root.nav-h; text: "Wrapped"; icon: Icons.history; key: "Ctrl 6"; on: root.nav-active == 6; clicked => { root.nav(6); } }
+                        NavItem { height: root.nav-h; text: "Sound"; icon: Icons.sliders-horizontal; key: "E"; clicked => { root.open-fullscreen(); } }
+                        NavItem { height: root.nav-h; text: "Shortcuts"; icon: Icons.keyboard; key: "?"; clicked => { root.open-shortcuts(); } }
+                        NavItem { height: root.nav-h; text: "Settings"; icon: Icons.settings; key: "Ctrl ,"; on: root.settings-open && root.settings-page != 3; clicked => { root.open-settings(); } }
                     }
                     if root.pinned.length > 0: SectionHead { text: "PINNED"; has-icon: false; }
-                    VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        for p in root.pinned: TreeItem { data: p; clicked(f) => { root.pinned-click(f); } }
+                    Flickable {
+                        height: min(pin-col.preferred-height, root.side-list-max);
+                        viewport-height: pin-col.preferred-height;
+                        interactive: false;
+                        pin-col := VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            for p in root.pinned: TreeItem { data: p; clicked(f) => { root.pinned-click(f); } }
+                        }
                     }
                     SectionHead { text: "FOLDERS"; icon: Icons.folder-plus; tip: "Add a library folder"; clicked => { root.add-root(); } }
                     // small minimums: in a low window the lists shrink (and scroll) instead of pushing the player bar off
                     tree-box := Rectangle {
                         vertical-stretch: 1;
                         min-height: 64px;
+                        preferred-height: 64px;
                     tree-view := ListView {
                         width: parent.width;
                         height: parent.height;
@@ -1221,11 +1308,16 @@ export component MainWindow inherits Window {
                     }
                     }
                     SectionHead { text: "PLAYLISTS"; icon: Icons.plus; tip: "New playlist"; icon2: Icons.folder-input; tip2: "Import playlists (M3U)"; clicked => { root.new-playlist(); } clicked2 => { root.import-playlist(); } }
-                    VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-bottom: root.playlists.length > 0 ? 16px : 0px;
-                        for p in root.playlists: TreeItem { data: p; clicked(f) => { root.playlist-click(f); } }
+                    Flickable {
+                        height: min(pl-col.preferred-height, root.side-list-max);
+                        viewport-height: pl-col.preferred-height;
+                        interactive: false;
+                        pl-col := VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-bottom: root.playlists.length > 0 ? 16px : 0px;
+                            for p in root.playlists: TreeItem { data: p; clicked(f) => { root.playlist-click(f); } }
+                        }
                     }
                     // the empty hint lines up with the section heading (24 px), not with the rows
                     HorizontalLayout {
@@ -1237,7 +1329,7 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { height: root.playlists.length == 0 ? 12px : 0px; }
                     // analysis progress: the card's height comes from its content (14 px inside, 14 px around)
-                    if root.scan-visible: VerticalLayout {
+                    if root.scan-visible && root.win-h >= 740px: VerticalLayout {
                         padding-left: 14px;
                         padding-right: 14px;
                         padding-top: 10px;
@@ -1258,7 +1350,7 @@ export component MainWindow inherits Window {
                                     Text { text: root.scan-title; font-size: 13px; font-weight: 600; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
                                     IconBtn { icon: root.scan-paused ? Icons.play : Icons.pause; size: 22px; icon-size: 14px; boxed: false; tip: root.scan-paused ? "Resume analysis" : "Pause analysis"; clicked => { root.toggle-scan-pause(); } }
                                 }
-                                Text { text: root.scan-detail; font-size: 12px; color: Theme.faint; overflow: elide; }
+                                Text { visible: root.win-h >= 860px; height: self.visible ? 16px : 0px; text: root.scan-detail; font-size: 12px; color: Theme.faint; overflow: elide; }
                                 Rectangle {
                                     height: 4px;
                                     border-radius: 2px;
@@ -1273,6 +1365,8 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                    }
                     }
                 }
             }
@@ -1446,7 +1540,8 @@ export component MainWindow inherits Window {
                                     spacing: 24px;
                                     padding-top: 4px;
                                     padding-bottom: 24px;
-                                    if !root.searching || root.wrapped-period >= 0: Rectangle {
+                                    // (Wrapped has the most buttons: on a narrow window they need the cover's room)
+                                    if !root.searching || (root.wrapped-period >= 0 && !root.hero-tiny): Rectangle {
                                         width: 156px;
                                         height: 156px;
                                         y: parent.height - 156px - 24px;
@@ -1485,26 +1580,26 @@ export component MainWindow inherits Window {
                                             padding-top: 10px;
                                             spacing: 10px;
                                             alignment: start;
-                                            if root.hero-kind != 2: Btn { text: "Play all"; icon: Icons.play; primary: true; clicked => { root.play-folder(); } }
-                                            Btn { text: root.hero-kind == 2 ? "Shuffle again" : "Shuffle"; icon: Icons.shuffle; clicked => { if root.hero-kind == 2 { root.hero-action("reshuffle"); } else { root.shuffle-folder(); } } }
-                                            if root.hero-kind != 2: Btn { text: "Add to queue"; icon: Icons.list-plus; clicked => { root.queue-folder(); } }
+                                            if root.hero-kind != 2: Btn { text: "Play all"; short: root.hero-tiny; icon: Icons.play; primary: true; clicked => { root.play-folder(); } }
+                                            Btn { text: root.hero-kind == 2 ? "Shuffle again" : "Shuffle"; short: root.hero-short; icon: Icons.shuffle; clicked => { if root.hero-kind == 2 { root.hero-action("reshuffle"); } else { root.shuffle-folder(); } } }
+                                            if root.hero-kind != 2: Btn { text: "Add to queue"; short: root.hero-short; icon: Icons.list-plus; clicked => { root.queue-folder(); } }
                                             // an artist: their tracks, or their albums as cards
                                             // Wrapped: the period, and the history itself (an open file)
-                                            if root.wrapped-period >= 0: ToggleBtn { text: "This month"; on: root.wrapped-period == 0; clicked => { root.wrapped-set(0); } }
-                                            if root.wrapped-period >= 0: ToggleBtn { text: "This year"; on: root.wrapped-period == 1; clicked => { root.wrapped-set(1); } }
-                                            if root.wrapped-period >= 0: ToggleBtn { text: "All time"; on: root.wrapped-period == 2; clicked => { root.wrapped-set(2); } }
-                                            if root.wrapped-period >= 0: Btn { text: "Export CSV"; icon: Icons.save; clicked => { root.wrapped-set(10); } }
-                                            if root.wrapped-period >= 0: Btn { text: "History file"; icon: Icons.folder-open; clicked => { root.wrapped-set(11); } }
+                                            if root.wrapped-period >= 0: ToggleBtn { text: root.hero-short ? "Month" : "This month"; on: root.wrapped-period == 0; clicked => { root.wrapped-set(0); } }
+                                            if root.wrapped-period >= 0: ToggleBtn { text: root.hero-short ? "Year" : "This year"; on: root.wrapped-period == 1; clicked => { root.wrapped-set(1); } }
+                                            if root.wrapped-period >= 0: ToggleBtn { text: root.hero-short ? "All" : "All time"; on: root.wrapped-period == 2; clicked => { root.wrapped-set(2); } }
+                                            if root.wrapped-period >= 0: Btn { text: "Export CSV"; short: root.hero-short; icon: Icons.save; clicked => { root.wrapped-set(10); } }
+                                            if root.wrapped-period >= 0: Btn { text: "History file"; short: root.hero-short; icon: Icons.folder-open; clicked => { root.wrapped-set(11); } }
                                             if root.artist-tab >= 0: ToggleBtn { text: "Tracks"; on: root.artist-tab == 0; clicked => { root.artist-tab-set(0); } }
                                             if root.artist-tab >= 0: ToggleBtn { text: "Albums"; on: root.artist-tab == 1; clicked => { root.artist-tab-set(1); } }
-                                            if root.hero-kind == 0: Btn { text: root.hero-pinned ? "Unpin" : "Pin"; icon: root.hero-pinned ? Icons.pin-off : Icons.pin; clicked => { root.toggle-pin(); } }
+                                            if root.hero-kind == 0: Btn { text: root.hero-pinned ? "Unpin" : "Pin"; short: root.hero-short; icon: root.hero-pinned ? Icons.pin-off : Icons.pin; clicked => { root.toggle-pin(); } }
                                             // every track below this folder, as if it had no subfolders (remembered)
-                                            if root.hero-kind == 0 && root.has-subs: ToggleBtn { text: "Unbox subfolders"; on: root.flatten; clicked => { root.toggle-flatten(); } }
-                                            if root.hero-kind == 2: Btn { text: "Save as playlist"; icon: Icons.save; clicked => { root.hero-action("save-queue"); } }
-                                            if root.hero-kind == 2: Btn { text: "Clear queue"; icon: Icons.x; clicked => { root.hero-action("clear"); } }
-                                            if root.hero-kind == 3: Btn { text: "Rename"; icon: Icons.pencil; clicked => { root.hero-action("rename"); } }
-                                            if root.hero-kind == 3: Btn { text: "Export"; icon: Icons.external-link; clicked => { root.hero-action("export"); } }
-                                            if root.hero-kind == 3: Btn { text: "Delete"; icon: Icons.trash-2; clicked => { root.hero-action("delete"); } }
+                                            if root.hero-kind == 0 && root.has-subs: ToggleBtn { text: root.hero-short ? "Unbox" : "Unbox subfolders"; on: root.flatten; clicked => { root.toggle-flatten(); } }
+                                            if root.hero-kind == 2: Btn { text: "Save as playlist"; short: root.hero-short; icon: Icons.save; clicked => { root.hero-action("save-queue"); } }
+                                            if root.hero-kind == 2: Btn { text: "Clear queue"; short: root.hero-short; icon: Icons.x; clicked => { root.hero-action("clear"); } }
+                                            if root.hero-kind == 3: Btn { text: "Rename"; short: root.hero-short; icon: Icons.pencil; clicked => { root.hero-action("rename"); } }
+                                            if root.hero-kind == 3: Btn { text: "Export"; short: root.hero-short; icon: Icons.external-link; clicked => { root.hero-action("export"); } }
+                                            if root.hero-kind == 3: Btn { text: "Delete"; short: root.hero-short; icon: Icons.trash-2; clicked => { root.hero-action("delete"); } }
                                         }
                                     }
                                 }
@@ -1976,6 +2071,8 @@ export component MainWindow inherits Window {
             }
         }
 
+        }
+
         // ================= player bar
         Rectangle {
             height: 92px;
@@ -2044,23 +2141,29 @@ export component MainWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                     }
                 }
-                // tools
-                // tools: the volume slider stretches between 64 and 120 px, so the column always fits
-                HorizontalLayout {
+                // tools, and the volume on its own line below them, level with the seek bar: the slider takes what the
+                // line has left, so it can never be pushed out of the window
+                VerticalLayout {
                     width: root.bar-side-w;
-                    // narrow windows: tighter, and the output chip shows only its dot
+                    alignment: center;
+                    spacing: 6px;
+                tools-row := HorizontalLayout {
+                    height: 50px;
+                    // narrow windows: tighter, and the output chip shows only its dot when its text has no room
                     spacing: root.bar-side-w < 420px ? 2px : 6px;
-                    Rectangle { horizontal-stretch: 0.001; }
+                    property <length> others: 36px * 4 + qb-lufs.width + qb-flac.width + self.spacing * 8;
+                    property <bool> chip-full: chip1.preferred-width + 30px + self.others <= root.bar-side-w;
+                    Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
                         alignment: center;
                         Rectangle {
                             height: 30px;
-                            width: root.bar-side-w >= 420px ? chip1.preferred-width + 30px : 28px;
+                            width: tools-row.chip-full ? chip1.preferred-width + 30px : 28px;
                             border-radius: 9px;
                             border-width: 1px;
                             border-color: root.fidelity == 1 ? #2fe6c026 : Theme.line;
                             Rectangle { x: 11px; width: 6px; height: 6px; border-radius: 3px; background: root.fidelity == 1 ? Theme.teal : root.fidelity == 0 ? Theme.faint : Theme.warn; }
-                            chip1 := Text { visible: root.bar-side-w >= 420px; x: 23px; text: root.chip-text; font-size: 12px; font-weight: 600; color: root.fidelity == 1 ? #9fe9d6 : Theme.dim; }
+                            chip1 := Text { visible: tools-row.chip-full; x: 23px; text: root.chip-text; font-size: 12px; font-weight: 600; color: root.fidelity == 1 ? #9fe9d6 : Theme.dim; }
                             background: root.fidelity == 1 ? (chip-ta.has-hover ? #2fe6c01a : #2fe6c00d) : (chip-ta.has-hover ? #ffffff12 : #ffffff08);
                             chip-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-output(); } }
                         }
@@ -2086,7 +2189,7 @@ export component MainWindow inherits Window {
                     // loudness normalization: teal while it levels the tracks; its box opens above
                     VerticalLayout {
                         alignment: center;
-                        QualityBtn {
+                        qb-lufs := QualityBtn {
                             label: "LUFS";
                             on: (root.normalize && !root.bit-perfect) || root.norm-open;
                             tip: root.bit-perfect ? "Loudness normalization (off in bit-perfect mode)" : root.normalize ? "Loudness normalization: " + root.norm-text : "Loudness normalization: off";
@@ -2100,7 +2203,7 @@ export component MainWindow inherits Window {
                     // quality filter: teal while it hides something; its box opens above
                     VerticalLayout {
                         alignment: center;
-                        QualityBtn {
+                        qb-flac := QualityBtn {
                             on: root.qf-active || root.qf-open;
                             tip: root.qf-active ? "Quality filter: " + root.qf-summary : "Quality filter";
                             clicked => {
@@ -2129,13 +2232,16 @@ export component MainWindow inherits Window {
                     }
                     VerticalLayout { alignment: center; CtrlBtn { icon: Icons.minimize-2; tip: "Mini player (Ctrl M)"; clicked => { root.open-mini(); } } }
                     VerticalLayout { alignment: center; CtrlBtn { icon: Icons.maximize-2; tip: "Full-screen player (F)"; clicked => { root.open-fullscreen(); } } }
-                    VerticalLayout { alignment: center; CtrlBtn { icon: root.muted || root.volume == 0 ? Icons.volume-x : root.volume < 0.5 ? Icons.volume-1 : Icons.volume-2; tip: "Mute (M)"; clicked => { root.toggle-mute(); } } }
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-                        min-width: 64px;
-                        max-width: 120px;
-                        Slider { wheel-step: 0.05; height: 34px; value: root.muted ? 0 : root.volume; moved(v) => { root.set-volume(v); } committed(v) => { root.set-volume(v); } }
+                }
+                    HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        VolumeBar {
+                            width: min(root.bar-side-w, 250px);
+                            volume: root.volume;
+                            muted: root.muted;
+                            set(v) => { root.set-volume(v); }
+                            toggle-mute => { root.toggle-mute(); }
+                        }
                     }
                 }
             }
@@ -2433,7 +2539,7 @@ export component MainWindow inherits Window {
             opacity: root.fs-backdrop-show-b ? 0.9 : 0;
             animate opacity { duration: root.fs-backdrop-ms * 1ms; easing: ease-in-out; }
         }
-        if Deck.vis-on: Image {
+        if Deck.vis-on && !PlayState.light: Image {
             width: parent.width;
             height: parent.height;
             source: Deck.vis-frame;
@@ -2444,7 +2550,7 @@ export component MainWindow inherits Window {
         Rectangle { background: @linear-gradient(90deg, #05070b80 0%, #05070b00 22%, #05070b00 48%, #05070bb3 100%); }
         Rectangle { background: @linear-gradient(180deg, #05070b66 0%, #05070b00 25%, #05070b00 70%, #05070bb3 100%); }
         property <length> right-col: min(820px, (self.width - 120px) * 0.52);
-        property <length> disc: min((self.width - self.right-col - 140px) * 0.78, (self.height - 360px), 560px);
+        property <length> disc: min((self.width - self.right-col - 140px) * 0.78, max(120px, (self.height - 456px) / 1.12), 560px);
         // header
         HorizontalLayout {
             x: 40px;
@@ -2493,10 +2599,10 @@ export component MainWindow inherits Window {
                     for o[i] in ["Visualizer", "Disc only"]: Rectangle {
                         width: sv-t.preferred-width + 28px;
                         border-radius: 9px;
-                        background: (i == 0) == Deck.vis-on ? #ffffff1a : (sv-ta.has-hover ? #ffffff0a : transparent);
+                        background: (i == 0) == (Deck.vis-on && !PlayState.light) ? #ffffff1a : (sv-ta.has-hover ? #ffffff0a : transparent);
                         animate background { duration: Motion.fast; }
-                        sv-t := Text { text: o; font-size: 13px; font-weight: 600; color: (i == 0) == Deck.vis-on ? Theme.text : Theme.dim; }
-                        sv-ta := TouchArea { mouse-cursor: pointer; clicked => { if (i == 0) != Deck.vis-on { Deck.toggle-vis(); } } }
+                        sv-t := Text { text: o; font-size: 13px; font-weight: 600; color: (i == 0) == (Deck.vis-on && !PlayState.light) ? Theme.text : Theme.dim; }
+                        sv-ta := TouchArea { mouse-cursor: pointer; clicked => { if (i == 0) != (Deck.vis-on && !PlayState.light) { Deck.toggle-vis(); } } }
                     }
                 }
             }
@@ -2523,7 +2629,7 @@ export component MainWindow inherits Window {
                     cover: root.xf-going ? root.prev-np-cover : root.np-cover;
                     has-cover: root.xf-going ? root.prev-np-has-cover : root.np-has-cover;
                     has-track: root.has-track;
-                    still: root.still-cover;
+                    still: root.still-cover || PlayState.light;
                     disc: fsr.disc;
                     pulse: root.disc-pulse && !root.xf-going ? Deck.disc-scale : 1;
                     angle: Deck.disc-angle;
@@ -2540,7 +2646,7 @@ export component MainWindow inherits Window {
                     t: root.np;
                     cover: root.np-cover;
                     has-cover: root.np-has-cover;
-                    still: root.still-cover;
+                    still: root.still-cover || PlayState.light;
                     disc: fsr.disc;
                     pulse: root.disc-pulse && !root.xf-going ? Deck.disc-scale : 1;
                     angle: Deck.disc-angle;
@@ -2587,26 +2693,38 @@ export component MainWindow inherits Window {
             HorizontalLayout {
                 alignment: center;
                 spacing: 10px;
-                IconBtn { icon: root.muted ? Icons.volume-x : Icons.volume-2; size: 38px; on: root.muted; clicked => { root.toggle-mute(); } }
                 // the same main volume as in the player bar
                 VerticalLayout {
                     alignment: center;
-                    width: 130px;
-                    Slider { wheel-step: 0.05; height: 34px; value: root.muted ? 0 : root.volume; moved(v) => { root.set-volume(v); } committed(v) => { root.set-volume(v); } }
+                    VolumeBar {
+                        width: 230px;
+                        volume: root.volume;
+                        muted: root.muted;
+                        set(v) => { root.set-volume(v); }
+                        toggle-mute => { root.toggle-mute(); }
+                    }
                 }
                 Rectangle { width: 6px; }
                 IconBtn { icon: Icons.refresh-cw; size: 38px; clicked => { root.seek(0); } }
                 IconBtn { icon: Icons.square; size: 38px; clicked => { root.stop(); } }
-                IconBtn { icon: Icons.sparkles; size: 38px; on: Deck.vis-on; clicked => { Deck.toggle-vis(); } }
+                IconBtn { icon: Icons.sparkles; size: 38px; on: Deck.vis-on && !PlayState.light; clicked => { Deck.toggle-vis(); } }
                 IconBtn { icon: Icons.external-link; size: 38px; clicked => { root.reveal-current(); } }
             }
         }
         // right: sound deck, EQ, output (scrolls with the wheel)
-        fs-wheel := TouchArea {
+        if root.bit-perfect: ModeNotice {
             x: parent.width - parent.right-col - 40px;
             y: 84px;
             width: parent.right-col;
-            height: parent.height - 84px;
+            init => { root.fs-notice = self.height; }
+            changed height => { root.fs-notice = self.height; }
+            normal => { root.set-bit-perfect(false); }
+        }
+        fs-wheel := TouchArea {
+            x: parent.width - parent.right-col - 40px;
+            y: 84px + (root.bit-perfect ? root.fs-notice + 14px : 0px);
+            width: parent.right-col;
+            height: parent.height - self.y;
             scroll-event(e) => {
                 root.fs-scroll-target = clamp(root.fs-scroll-target - e.delta-y * 100 / 60, 0px, max(0px, fs-col.preferred-height - self.height));
                 root.wheel-used();
@@ -2623,6 +2741,13 @@ export component MainWindow inherits Window {
                     padding-bottom: 24px;
                     SoundRack { }
                     EqCard { }
+                    PreampCard { }
+                    HeadphonesCard { }
+                    dyn-card := DynamicsCard {
+                        near: root.fs-open && dyn-card.y - root.fs-scroll-target < fs-wheel.height && dyn-card.y + dyn-card.height > root.fs-scroll-target;
+                        position: root.position;
+                        seek(f) => { root.seek(f); }
+                    }
                     // output
                     Rectangle {
                         height: out-col.preferred-height;
@@ -2689,8 +2814,9 @@ export component MainWindow inherits Window {
                             }
                             OptionRow {
                                 title: "Disc pulses with the bass";
-                                text: "The full-screen record swells on kicks and drops. Off: it only turns.";
-                                on: root.disc-pulse;
+                                text: PlayState.light ? "Off in light mode (Settings, System)." : "The full-screen record swells on kicks and drops. Off: it only turns.";
+                                on: root.disc-pulse && !PlayState.light;
+                                enabled: !PlayState.light;
                                 toggled(v) => { root.out-disc-pulse(v); }
                             }
                             OptionRow {
@@ -2736,7 +2862,7 @@ export component MainWindow inherits Window {
         // the column scrolls under soft fades at both edges
         Rectangle {
             x: parent.width - parent.right-col - 40px;
-            y: 84px;
+            y: fs-wheel.y;
             width: parent.right-col;
             height: 22px;
             background: @linear-gradient(180deg, #05070bd0 0%, #05070b00 100%);
@@ -2857,7 +2983,7 @@ export component MainWindow inherits Window {
                             color: Theme.text;
                         }
                         Text {
-                            text: root.settings-page == 0 ? "How tracks sound and follow each other." : root.settings-page == 1 ? "The folders TVIMP reads, and how it lists them." : root.settings-page == 2 ? "TVIMP and the world around it: Discord, Last.fm, the default player, Explorer, the tray." : root.settings-page == 3 ? "Every key TVIMP listens to. Change one: press Change, then the new key. Escape cancels." : "";
+                            text: root.settings-page == 0 ? "How tracks sound and follow each other." : root.settings-page == 1 ? "The folders TVIMP reads, and how it lists them." : root.settings-page == 2 ? "TVIMP and the world around it: Discord, Last.fm, the default player, the file manager, the tray." : root.settings-page == 3 ? "Every key TVIMP listens to. Change one: press Change, then the new key. Escape cancels." : "";
                             font-size: 14px;
                             color: Theme.dim;
                             wrap: word-wrap;
@@ -2914,9 +3040,9 @@ export component MainWindow inherits Window {
                         }
                         SettingsCard {
                             title: "FULL-SCREEN PLAYER";
-                            OptionRow { title: "Spinning disc"; text: "The cover turns like a record (as fast as the music plays). Off: a still cover."; on: !root.still-cover; toggled(v) => { root.out-still-cover(!v); } }
-                            OptionRow { title: "Disc pulses with the bass"; text: "The record swells on kicks and drops. Never during a crossfade."; on: root.disc-pulse; toggled(v) => { root.out-disc-pulse(v); } }
-                            OptionRow { title: "Background visualizer"; text: "The visualizer, blurred, behind the whole window."; on: root.bg-vis; toggled(v) => { root.toggle-bg-vis(); } }
+                            OptionRow { title: "Spinning disc"; text: PlayState.light ? "Off in light mode (System)." : "The cover turns like a record (as fast as the music plays). Off: a still cover."; on: !root.still-cover && !PlayState.light; enabled: !PlayState.light; toggled(v) => { root.out-still-cover(!v); } }
+                            OptionRow { title: "Disc pulses with the bass"; text: PlayState.light ? "Off in light mode (System)." : "The record swells on kicks and drops. Never during a crossfade."; on: root.disc-pulse && !PlayState.light; enabled: !PlayState.light; toggled(v) => { root.out-disc-pulse(v); } }
+                            OptionRow { title: "Background visualizer"; text: PlayState.light ? "Off in light mode (System)." : "The visualizer, blurred, behind the whole window."; on: root.bg-vis; enabled: !PlayState.light; toggled(v) => { root.toggle-bg-vis(); } }
                         }
                     }
                     // ---------------- library
@@ -2950,6 +3076,11 @@ export component MainWindow inherits Window {
                     // ---------------- system
                     if root.settings-page == 2: VerticalLayout {
                         spacing: 26px;
+                        SettingsCard {
+                            title: "PERFORMANCE";
+                            OptionRow { title: "Light mode"; text: "Nothing moves by itself: no visualizer, a still cover instead of the disc, no live spectrum. For slower computers and longer battery life. The sound stays the same."; on: PlayState.light; toggled(v) => { root.out-light(v); } }
+                            ActionRow { title: "How smoothly does it run?"; text: "TVIMP scrolls and opens the full screen by itself for about ten seconds, then says what is slow here."; button: "Measure"; clicked => { root.measure-smoothness(); } }
+                        }
                         SettingsCard {
                             title: "ONLINE";
                             OptionRow {
@@ -3002,15 +3133,15 @@ export component MainWindow inherits Window {
                             }
                         }
                         SettingsCard {
-                            title: "WINDOWS";
+                            title: root.on-linux ? "DESKTOP" : "WINDOWS";
                             ActionRow {
                                 title: root.is-default-player ? "TVIMP opens your music files" : "Default music player";
-                                text: "Double-clicked audio files open in TVIMP (FLAC, MP3, M4A, OGG, OPUS, WAV and more). Windows asks you to confirm in its own window.";
+                                text: "Double-clicked audio files open in TVIMP (FLAC, MP3, M4A, OGG, OPUS, WAV and more)." + (root.on-linux ? "" : " Windows asks you to confirm in its own window.");
                                 button: root.is-default-player ? "Set again" : "Make default";
                                 clicked => { root.sys-make-default(); }
                             }
-                            OptionRow { title: "Explorer menu"; text: "\u{201c}Play with TVIMP\u{201d} and \u{201c}Add to TVIMP queue\u{201d} on audio files and folders."; on: root.explorer-menu-on; toggled(v) => { root.sys-explorer-menu(v); } }
-                            OptionRow { title: "Close to the tray"; text: "Closing the window keeps the music playing; TVIMP waits in the tray by the clock."; on: root.close-to-tray; toggled(v) => { root.out-close-to-tray(v); } }
+                            OptionRow { title: root.on-linux ? "Dolphin menu" : "Explorer menu"; text: "\u{201c}Play with TVIMP\u{201d} and \u{201c}Add to TVIMP queue\u{201d} on audio files and folders."; on: root.explorer-menu-on; toggled(v) => { root.sys-explorer-menu(v); } }
+                            OptionRow { title: "Close to the tray"; text: "Closing the window keeps the music playing; TVIMP waits in the tray by the clock." + (root.on-linux ? " GNOME needs its AppIndicator extension for that." : ""); on: root.close-to-tray; toggled(v) => { root.out-close-to-tray(v); } }
                             OptionRow { title: "Always on top"; text: "The window stays above other windows."; on: root.on-top; toggled(v) => { root.out-on-top(v); } }
                         }
                     }

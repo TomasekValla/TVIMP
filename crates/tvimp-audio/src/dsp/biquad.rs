@@ -11,6 +11,9 @@ pub enum Kind {
     Peaking,
     LowShelf,
     HighShelf,
+    /// Shelves whose Q sets the slope (the Audio EQ Cookbook, as in Equalizer APO); 0.707 = the plain shelves above.
+    LowShelfQ,
+    HighShelfQ,
     Notch,
 }
 
@@ -58,17 +61,22 @@ impl Coefs {
                 let alpha = sin / (2.0 * q);
                 norm(1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a)
             }
-            Kind::LowShelf | Kind::HighShelf => {
+            Kind::LowShelf | Kind::HighShelf | Kind::LowShelfQ | Kind::HighShelfQ => {
+                let low = matches!(kind, Kind::LowShelf | Kind::LowShelfQ);
                 if f >= 1.0 {
-                    return if kind == Kind::LowShelf { Coefs { b0: a * a, ..Coefs::IDENTITY } } else { Coefs::IDENTITY };
+                    return if low { Coefs { b0: a * a, ..Coefs::IDENTITY } } else { Coefs::IDENTITY };
                 }
                 if f <= 0.0 {
-                    return if kind == Kind::LowShelf { Coefs::IDENTITY } else { Coefs { b0: a * a, ..Coefs::IDENTITY } };
+                    return if low { Coefs::IDENTITY } else { Coefs { b0: a * a, ..Coefs::IDENTITY } };
                 }
-                // shelf slope S = 1
-                let alpha = sin / 2.0 * 2f64.sqrt();
+                let alpha = if matches!(kind, Kind::LowShelfQ | Kind::HighShelfQ) {
+                    sin / (2.0 * q.max(0.05))
+                } else {
+                    // shelf slope S = 1
+                    sin / 2.0 * 2f64.sqrt()
+                };
                 let k = 2.0 * a.sqrt() * alpha;
-                if kind == Kind::LowShelf {
+                if low {
                     norm(
                         a * ((a + 1.0) - (a - 1.0) * cos + k),
                         2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
@@ -165,6 +173,11 @@ mod tests {
         assert!((ls.response_db(100.0, r) - 3.0).abs() < 0.01);
         let hs = Coefs::new(Kind::HighShelf, 5000.0, 1.0, -6.0, r);
         assert!((hs.response_db(20000.0, r) + 6.0).abs() < 0.2);
+        // a shelf with a Q: at 0.707 the plain one, a lower Q = a wider, gentler slope
+        let q = |q: f64| Coefs::new(Kind::LowShelfQ, 100.0, q, 6.0, r);
+        assert!((q(std::f64::consts::FRAC_1_SQRT_2).response_db(300.0, r) - ls.response_db(300.0, r)).abs() < 1e-9);
+        assert!((q(0.3).response_db(100.0, r) - 3.0).abs() < 0.01);
+        assert!(q(0.3).response_db(250.0, r) > ls.response_db(250.0, r) + 0.3, "{} {}", q(0.3).response_db(250.0, r), ls.response_db(250.0, r));
         let n = Coefs::new(Kind::Notch, 1000.0, 1.0, 0.0, r);
         assert!(n.response_db(1000.0, r) < -100.0);
     }
