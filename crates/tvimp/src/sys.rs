@@ -40,6 +40,18 @@ pub fn local_stamp() -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 }
 
+#[cfg(windows)]
+pub fn local_stamp() -> String {
+    // SAFETY: only fills and returns a plain struct.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn local_stamp() -> String {
+    String::new()
+}
+
 /// Lowers the calling thread to background priority (Windows: also low I/O priority), so library analysis only uses
 /// what nobody else wants.
 pub fn background_thread() {

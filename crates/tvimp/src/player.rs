@@ -1424,6 +1424,23 @@ fn on_event(gen: u64, e: Event) {
         Event::Advanced(tag) => p.advanced(tag),
         Event::Error(msg) => toast(&friendly_error(&msg)),
         Event::DeviceLost(name) => toast(&format!("{name} went away: paused")),
+        Event::Gaps(g) => {
+            let title = p.current.and_then(track).map(|t| t.display_title()).unwrap_or_default();
+            log_gaps(&g, &title);
+        }
+    }
+}
+
+/// Writes down when the sound was interrupted and why (`sound-gaps.log` in the cache folder, this computer only). A
+/// crackle without a line here came after TVIMP: the driver, the Bluetooth link, the headphones.
+fn log_gaps(g: &tvimp_audio::engine::Gaps, title: &str) {
+    use std::io::Write;
+    let path = crate::paths::cache_dir().join("sound-gaps.log");
+    // it never grows over 256 KB
+    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+    let file = std::fs::OpenOptions::new().create(true).write(true).append(!fresh).truncate(fresh).open(&path);
+    if let Ok(mut f) = file {
+        let _ = writeln!(f, "{}  decoder behind {}x, device late {}x, longest wait {} ms  {title}", crate::sys::local_stamp(), g.empty, g.late, g.stall_ms);
     }
 }
 

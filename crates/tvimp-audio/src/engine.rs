@@ -71,6 +71,19 @@ pub enum Event {
     Error(String),
     /// The device went away while playing (its name): playback paused where it was.
     DeviceLost(String),
+    /// The sound had gaps (at most one report a second).
+    Gaps(Gaps),
+}
+
+/// Where the sound was interrupted, to tell a slow decoder from a late device thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gaps {
+    /// The decoder had not prepared enough.
+    pub empty: u64,
+    /// The device thread woke up after the device had run dry.
+    pub late: u64,
+    /// The longest pause between two rounds of the decoder thread, ms.
+    pub stall_ms: u64,
 }
 
 pub type EventSink = Box<dyn Fn(Event) + Send>;
@@ -305,6 +318,10 @@ impl Player {
     }
 }
 
+/// The mix of a crossfade is stored this much quieter (24 dB of room): two loud tracks together go over full scale, and
+/// clipping them here, before the normalization turns them down, crackled in the middle of the fade.
+const MIX_ROOM: f64 = 16.0;
+
 /// A running crossfade: the next track decodes alongside the end of the current one.
 struct Xf {
     dec: Decoder,
@@ -352,6 +369,8 @@ struct Worker {
     /// Processed samples not yet in the ring.
     pending: Vec<i32>,
     scratch: Vec<i32>,
+    /// How much quieter `scratch` is stored than it is (`MIX_ROOM` in a crossfade).
+    scratch_scale: f64,
     processed: Vec<i32>,
     /// Output frames produced since the last seek.
     out_written: u64,
@@ -402,6 +421,35 @@ fn make_fill(sh: Arc<Shared>, mut cons: crate::ring::Consumer, ch: usize) -> cra
     })
 }
 
+/// Watches the gap counters from the decoder thread's loop.
+#[derive(Default)]
+struct GapWatch {
+    empty: u64,
+    late: u64,
+    found: Gaps,
+    last_round: Option<std::time::Instant>,
+    last_report: Option<std::time::Instant>,
+}
+
+impl GapWatch {
+    fn round(&mut self, now: std::time::Instant, playing: bool, empty: u64, late: u64) -> Option<Gaps> {
+        // `late` starts over with every new stream
+        self.found.empty += empty.saturating_sub(self.empty);
+        self.found.late += if late >= self.late { late - self.late } else { late };
+        (self.empty, self.late) = (empty, late);
+        if let (true, Some(t)) = (playing, self.last_round) {
+            self.found.stall_ms = self.found.stall_ms.max(now.duration_since(t).as_millis() as u64);
+        }
+        self.last_round = playing.then_some(now);
+        if self.last_report.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return None;
+        }
+        self.last_report = Some(now);
+        let g = std::mem::take(&mut self.found);
+        (g.empty > 0 || g.late > 0).then_some(g)
+    }
+}
+
 impl Worker {
     fn new(dec: Decoder, settings: OutputSettings, shared: Arc<Shared>, status: Arc<Mutex<Option<OutputStatus>>>, events: EventSink) -> Self {
         let mut info = dec.info().clone();
@@ -440,6 +488,7 @@ impl Worker {
             prod: None,
             pending: Vec::new(),
             scratch: Vec::new(),
+            scratch_scale: 1.0,
             processed: Vec::new(),
             out_written: 0,
             dither_bits: 32,
@@ -450,6 +499,9 @@ impl Worker {
     }
 
     fn run(mut self, rx: Receiver<Cmd>) {
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::output::sys::audio_priority();
+        let mut watch = GapWatch::default();
         loop {
             // playing: top up the ring every few ms; paused: just wait for commands
             let wait = if self.playing { Duration::from_millis(5) } else { Duration::from_secs(3600) };
@@ -463,8 +515,21 @@ impl Worker {
                 self.pump();
                 self.check_end();
             }
+            let late = self.late();
+            if let Some(g) = watch.round(std::time::Instant::now(), self.playing, self.shared.underruns.load(Ordering::Relaxed), late) {
+                (self.events)(Event::Gaps(g));
+            }
         }
         self.close();
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn late(&self) -> u64 {
+        self.stream.as_ref().map_or(0, |s| s.late.load(Ordering::Relaxed))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn late(&self) -> u64 {
+        0
     }
 
     /// The device went away: pause where the music was (like the big players: headphones out = silence, not the
@@ -716,8 +781,12 @@ impl Worker {
     fn next_raw(&mut self) -> Result<Option<(u64, u64)>, crate::Error> {
         // a crossfade ended with the last block: from this one on, the new track's own normalization
         if let Some(n) = self.norm_switch.take() {
+            if let Some(c) = &mut self.chain {
+                c.hold(false);
+            }
             self.set_norm(n);
         }
+        self.scratch_scale = 1.0;
         let ch = self.info.channels as usize;
         // start a crossfade when the current track is within the fade of its end
         if self.xf.is_none() && !self.looping {
@@ -733,6 +802,9 @@ impl Worker {
                 let left = self.dec.total_frames().unwrap_or(0).saturating_sub(self.dec.position()).max(1);
                 let mono = n.decoder.info().channels == 1;
                 let rel = if self.chain.is_some() { 10f64.powf((n.norm_db - self.norm_cur) / 20.0) } else { 1.0 };
+                if let Some(c) = &mut self.chain {
+                    c.hold(true);
+                }
                 self.xf = Some(Xf {
                     dec: n.decoder,
                     tag: n.tag,
@@ -777,9 +849,13 @@ impl Worker {
             let src_b = xf.dec.position().saturating_sub((xf.b.len() / ch) as u64);
             let n = if a_eof { xf.b.len() / ch } else { (xf.a.len().min(xf.b.len())) / ch };
             self.scratch.clear();
+            // more than two channels play without the chain and its limiter: a plain fade, which cannot get louder
+            let (equal_power, scale) = if self.chain.is_some() { (true, MIX_ROOM) } else { (false, 1.0) };
+            self.scratch_scale = scale;
             for f in 0..n {
                 let x = ((xf.done + f as u64) as f64 / xf.len as f64).min(1.0);
-                let (ga, gb) = ((x * std::f64::consts::FRAC_PI_2).cos(), (x * std::f64::consts::FRAC_PI_2).sin() * xf.rel);
+                let (ga, gb) = if equal_power { ((x * std::f64::consts::FRAC_PI_2).cos(), (x * std::f64::consts::FRAC_PI_2).sin()) } else { (1.0 - x, x) };
+                let (ga, gb) = (ga / scale, gb * xf.rel / scale);
                 for c in 0..ch {
                     let a = xf.a.get(f * ch + c).copied().unwrap_or(0) as f64;
                     let b = xf.b.get(f * ch + c).copied().unwrap_or(0) as f64;
@@ -855,7 +931,7 @@ impl Worker {
                 self.processed.clear();
                 let tempo = match &mut self.chain {
                     Some(c) => {
-                        c.process(&self.scratch, &mut self.processed, self.dither_bits);
+                        c.process_scaled(&self.scratch, self.scratch_scale, &mut self.processed, self.dither_bits);
                         self.shared.dsp_active.store(!c.bypassed(), Ordering::Release);
                         let now = if c.bypassed() { Meters::default() } else { c.meters() };
                         if let Ok(mut m) = self.shared.meters.lock() {
@@ -1018,7 +1094,7 @@ mod tests {
         let (mut frames, mut tracks, mut all) = (0, Vec::new(), Vec::new());
         while let Some((_, t)) = w.next_raw().unwrap() {
             frames += w.scratch.len() / 2;
-            all.extend_from_slice(&w.scratch);
+            all.extend(w.scratch.iter().map(|s| (*s as f64 * w.scratch_scale) as i32));
             if tracks.last() != Some(&t) {
                 tracks.push(t);
             }
@@ -1114,7 +1190,7 @@ mod tests {
                 w.command(Cmd::SetDsp(Box::new(Params { norm_db: 0.0, ..Params::default() })));
             }
             let mut p = Vec::new();
-            w.chain.as_mut().unwrap().process(&w.scratch, &mut p, 24);
+            w.chain.as_mut().unwrap().process_scaled(&w.scratch, w.scratch_scale, &mut p, 24);
             out.extend_from_slice(&p);
         }
         let lv: Vec<f64> = out.chunks(2).map(|f| f[0] as f64 / (1000i64 << 16) as f64).collect();
@@ -1125,6 +1201,86 @@ mod tests {
         let step = lv.windows(2).skip(1_000).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
         assert!(step < 0.01, "a level step of {step}");
         assert_eq!(w.norm_cur, 0.0);
+    }
+
+    #[test]
+    fn gaps_are_reported_once_a_second_with_their_cause() {
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut w = GapWatch::default();
+        assert_eq!(w.round(at(0), true, 0, 0), None);
+        assert_eq!(w.round(at(300), true, 2, 1), None);
+        assert_eq!(w.round(at(305), true, 3, 1), None);
+        assert_eq!(w.round(at(1000), true, 3, 1), Some(Gaps { empty: 3, late: 1, stall_ms: 695 }));
+        assert_eq!(w.round(at(2100), true, 3, 1), None);
+        // a new stream counts from zero again
+        assert_eq!(w.round(at(3200), true, 3, 0), None);
+        assert_eq!(w.round(at(4300), true, 3, 2).map(|g| g.late), Some(2));
+    }
+
+    /// What the device gets, 0-1, left channel.
+    fn play(w: &mut Worker) -> Vec<f64> {
+        while !w.shared.eof.load(Ordering::Acquire) {
+            w.decode_more();
+        }
+        w.pending.chunks(2).map(|f| f[0] as f64 / 2_147_483_648.0).collect()
+    }
+
+    /// Two tracks near full scale: the sum in the middle of the fade is over it, and is turned down whole by the
+    /// normalization instead of being cut off before (that crackled for seconds).
+    #[test]
+    fn a_crossfade_of_loud_tracks_does_not_clip() {
+        let a = wav("loud-a", 40_000, 32_000, 44100);
+        let b = wav("loud-b", 40_000, 32_000, 44100);
+        let full = 32_000.0 / 32_768.0;
+        for (na, nb) in [(-9.0, -9.0), (-10.0, 0.0)] {
+            let mut w = worker(&a);
+            w.command(Cmd::SetDsp(Box::new(Params { norm_db: na, ..Params::default() })));
+            w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 3, crossfade_frames: 20_000, norm_db: nb }));
+            let out = play(&mut w);
+            let (ga, gb) = (10f64.powf(na / 20.0) * full, 10f64.powf(nb / 20.0) * full);
+            // the loudest point of cos * ga + sin * gb; over full scale only the limiter may touch it
+            let want = ga.hypot(gb).min(1.0);
+            let peak = out.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            assert!((peak - want).abs() < 0.01, "peak {peak} instead of {want}");
+        }
+    }
+
+    /// With nothing switched on, the limiter works during the fade only; before and after it the samples are untouched.
+    #[test]
+    fn a_neutral_crossfade_is_limited_and_then_untouched() {
+        let a = wav("neutral-a", 40_000, 30_000, 44100);
+        let b = wav("neutral-b", 60_000, 30_000, 44100);
+        let mut w = worker(&a);
+        w.command(Cmd::SetDsp(Box::default()));
+        w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 3, crossfade_frames: 20_000, norm_db: 0.0 }));
+        let out = play(&mut w);
+        let v = 30_000.0 / 32_768.0;
+        assert_eq!(out[10_000], v);
+        assert_eq!(*out.last().unwrap(), v);
+        assert!(w.chain.as_ref().unwrap().bypassed());
+        assert!(out.iter().all(|x| x.abs() <= 1.0));
+        let step = out.windows(2).map(|x| (x[1] - x[0]).abs()).fold(0.0, f64::max);
+        assert!(step < 0.01, "a level step of {step}");
+    }
+
+    /// Real tracks, by hand: TVIMP_FADE="a|b|normalization of a|of b|out.f32".
+    #[test]
+    #[ignore]
+    fn render_a_crossfade() {
+        let v = std::env::var("TVIMP_FADE").unwrap();
+        let v: Vec<&str> = v.split('|').collect();
+        let mut w = worker(std::path::Path::new(v[0]));
+        let (na, nb): (f64, f64) = (v[2].parse().unwrap(), v[3].parse().unwrap());
+        let (rate, total) = (w.info.rate as u64, w.dec.total_frames().unwrap());
+        w.restart_at(total - 14 * rate);
+        w.command(Cmd::SetDsp(Box::new(Params { norm_db: na, ..Params::default() })));
+        w.next = Some(Box::new(Next { decoder: Decoder::open_path(std::path::Path::new(v[1])).unwrap(), tag: 3, crossfade_frames: 12 * rate, norm_db: nb }));
+        while w.out_written < 16 * rate {
+            w.decode_more();
+        }
+        let b: Vec<u8> = w.pending.iter().flat_map(|s| (*s as f32 / 2_147_483_648.0).to_le_bytes()).collect();
+        std::fs::write(v[4], b).unwrap();
     }
 
     #[test]

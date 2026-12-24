@@ -242,6 +242,8 @@ pub struct Stream {
     pub mode: ShareMode,
     pub device: DeviceInfo,
     pub underruns: Arc<AtomicU64>,
+    /// Writes that came too late: the device had already played everything it had.
+    pub late: Arc<AtomicU64>,
     pub frames: Arc<AtomicU64>,
     /// The card went away (unplugged) while playing.
     pub lost: Arc<AtomicBool>,
@@ -284,9 +286,10 @@ impl Stream {
         let (pcm, format, period) = unsafe { open_pcm(l, &pcm_name, src, mode)? };
         let stop = Arc::new(AtomicBool::new(false));
         let underruns = Arc::new(AtomicU64::new(0));
+        let late = Arc::new(AtomicU64::new(0));
         let frames = Arc::new(AtomicU64::new(0));
         let lost = Arc::new(AtomicBool::new(false));
-        let (st, un, fr, lo) = (stop.clone(), underruns.clone(), frames.clone(), lost.clone());
+        let (st, un, la, fr, lo) = (stop.clone(), underruns.clone(), late.clone(), frames.clone(), lost.clone());
         let handle = Handle(pcm);
         let (tx, rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -294,11 +297,11 @@ impl Stream {
             .spawn(move || {
                 let handle = handle;
                 let _ = tx.send(());
-                run(l, handle.0, format, period, fill, st, un, fr, lo);
+                run(l, handle.0, format, period, fill, st, un, la, fr, lo);
             })
             .map_err(|e| Error::Device(e.to_string()))?;
         let _ = rx.recv();
-        Ok(Stream { stop, thread: Some(thread), format, mode, device, underruns, frames, lost, moved: Arc::default() })
+        Ok(Stream { stop, thread: Some(thread), format, mode, device, underruns, late, frames, lost, moved: Arc::default() })
     }
 }
 
@@ -389,8 +392,11 @@ fn alsa_format(bytes: u16, valid: u16) -> c_int {
     }
 }
 
+/// Linux gives audio threads their priority through the system's own settings: nothing to do here.
+pub fn audio_priority() {}
+
 #[allow(clippy::too_many_arguments)]
-fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, stop: Arc<AtomicBool>, underruns: Arc<AtomicU64>, frames: Arc<AtomicU64>, lost: Arc<AtomicBool>) {
+fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, stop: Arc<AtomicBool>, underruns: Arc<AtomicU64>, late: Arc<AtomicU64>, frames: Arc<AtomicU64>, lost: Arc<AtomicBool>) {
     let ch = format.channels as usize;
     let mut samples = vec![0i32; period * ch];
     let mut bytes = vec![0u8; period * ch * format.container_bytes as usize];
@@ -416,6 +422,7 @@ fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, s
             let w = unsafe { (l.pcm_writei)(pcm, bytes.as_ptr().add(off * ch * format.container_bytes as usize) as *const c_void, (period - off) as c_ulong) };
             if w < 0 {
                 underruns.fetch_add(1, Ordering::Relaxed);
+                late.fetch_add(1, Ordering::Relaxed);
                 // underrun / suspend: recover and go on
                 if unsafe { (l.pcm_recover)(pcm, w as c_int, 1) } < 0 {
                     lost.store(true, Ordering::Release);

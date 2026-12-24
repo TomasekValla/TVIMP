@@ -433,6 +433,11 @@ pub struct Chain {
     /// 0 = bypassed (bit-identical), 1 = processed; fades over 10 ms between the two.
     mix: Glide,
     active: bool,
+    /// On although the controls are neutral (a crossfade: the sum of two tracks needs the limiter).
+    held: bool,
+    /// Frames until the limiter's look-ahead is filled: switched on, the untouched samples play until then (its empty
+    /// delay line was faded in and clicked).
+    warm: usize,
     scratch: Vec<f64>,
     dry: Vec<f64>,
     seed: u64,
@@ -471,6 +476,8 @@ impl Chain {
             limiter: Limiter::new(rate),
             mix: Glide::new(0.0, 0.01 / 3.0, rate),
             active: false,
+            held: false,
+            warm: 0,
             scratch: Vec::new(),
             dry: Vec::new(),
             seed: 0x2545_F491_4F6C_DD1D,
@@ -533,13 +540,21 @@ impl Chain {
         self.volume.set(if v <= 100.0 { (v / 100.0).powi(2) } else { 1.0 });
         self.drive.set(if v > 100.0 { 10f64.powf((v - 100.0) / 100.0 * 14.0 / 20.0) } else { 1.0 });
         self.knee = sat_knee(v);
-        let neutral = p.neutral();
+        let neutral = p.neutral() && !self.held;
         if neutral != !self.active {
             if !neutral && !self.active {
                 self.active = true;
+                self.warm = self.limiter.look;
             }
             self.mix.set(if neutral { 0.0 } else { 1.0 });
         }
+    }
+
+    /// Keeps the processing (its limiter) on during a crossfade, also with neutral controls.
+    pub fn hold(&mut self, on: bool) {
+        self.held = on;
+        let p = self.params.clone();
+        self.set(&p);
     }
 
     /// After a seek: drop the history (tails, WSOLA state).
@@ -572,6 +587,7 @@ impl Chain {
         }
         if !self.params.neutral() {
             self.mix.jump();
+            self.warm = 0;
         }
     }
 
@@ -595,13 +611,23 @@ impl Chain {
     /// Interleaved stereo i32 in (left-justified), interleaved stereo i32 appended to `out`.
     /// `dither_bits`: depth of the device (TPDF dither at its LSB; 32 = none).
     pub fn process(&mut self, input: &[i32], out: &mut Vec<i32>, dither_bits: u32) {
+        self.process_scaled(input, 1.0, out, dither_bits);
+    }
+
+    /// `process` for samples stored `scale` times quieter than they are: the sum of two tracks may be over full scale
+    /// here, the normalization, the volume and the limiter bring it back.
+    pub fn process_scaled(&mut self, input: &[i32], scale: f64, out: &mut Vec<i32>, dither_bits: u32) {
         if !self.active {
-            out.extend_from_slice(input);
+            if scale == 1.0 {
+                out.extend_from_slice(input);
+            } else {
+                out.extend(input.iter().map(|s| (*s as f64 * scale).clamp(i32::MIN as f64, i32::MAX as f64) as i32));
+            }
             return;
         }
         const S: f64 = 2_147_483_648.0;
         self.dry.clear();
-        self.dry.extend(input.iter().map(|s| *s as f64 / S));
+        self.dry.extend(input.iter().map(|s| *s as f64 * scale / S));
         // 1. tempo / pitch (may change the length)
         self.scratch.clear();
         let rate_idle = self.rate_stage.idle();
@@ -649,7 +675,12 @@ impl Chain {
             self.limit = self.limit.min(self.limiter.gain);
             let d = self.drive.step();
             let (mut l, mut r) = (soft_clip(l * d, self.knee), soft_clip(r * d, self.knee));
-            let m = self.mix.step();
+            let m = if self.warm > 0 && same_length {
+                self.warm -= 1;
+                0.0
+            } else {
+                self.mix.step()
+            };
             if m < 1.0 && same_length {
                 l = self.dry[2 * i] + (l - self.dry[2 * i]) * m;
                 r = self.dry[2 * i + 1] + (r - self.dry[2 * i + 1]) * m;
@@ -669,7 +700,7 @@ impl Chain {
             out.push(x.clamp(i32::MIN as f64, i32::MAX as f64) as i32);
         }
         self.scratch = buf;
-        if self.mix.value() == 0.0 && self.mix.settled() && self.params.neutral() && self.space.idle() && self.leveler.idle() && self.compressor.idle() {
+        if self.mix.value() == 0.0 && self.mix.settled() && self.params.neutral() && !self.held && self.space.idle() && self.leveler.idle() && self.compressor.idle() {
             // faded back to the bypass: from here on the samples are untouched again
             self.active = false;
             let p = self.params.clone();

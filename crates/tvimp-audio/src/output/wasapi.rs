@@ -168,6 +168,8 @@ pub struct Stream {
     pub device: DeviceInfo,
     /// Device thread wake-ups that found too little data (audible gaps).
     pub underruns: Arc<AtomicU64>,
+    /// Wake-ups that came too late: the device had already played everything it had.
+    pub late: Arc<AtomicU64>,
     /// Frames handed to the device so far.
     pub frames: Arc<AtomicU64>,
     /// The device went away (unplugged, Bluetooth dropped): the stream is dead.
@@ -189,6 +191,7 @@ impl Drop for Stream {
 struct Flags {
     stop: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
+    late: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
     lost: Arc<AtomicBool>,
     moved: Arc<AtomicBool>,
@@ -206,18 +209,19 @@ impl Stream {
     pub fn open(device_id: Option<&str>, src: &SourceFormat, mode: ShareMode, fill: Fill) -> Result<Stream, Error> {
         let stop = Arc::new(AtomicBool::new(false));
         let underruns = Arc::new(AtomicU64::new(0));
+        let late = Arc::new(AtomicU64::new(0));
         let frames = Arc::new(AtomicU64::new(0));
         let lost = Arc::new(AtomicBool::new(false));
         let moved = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let flags = Flags { stop: stop.clone(), underruns: underruns.clone(), frames: frames.clone(), lost: lost.clone(), moved: moved.clone() };
+        let flags = Flags { stop: stop.clone(), underruns: underruns.clone(), late: late.clone(), frames: frames.clone(), lost: lost.clone(), moved: moved.clone() };
         let (id, src) = (device_id.map(str::to_owned), src.clone());
         let thread = std::thread::Builder::new()
             .name("audio-out".into())
             .spawn(move || run(id, src, mode, fill, tx, flags))
             .map_err(|e| Error::Device(e.to_string()))?;
         match rx.recv() {
-            Ok(Ok(o)) => Ok(Stream { stop, thread: Some(thread), format: o.format, mode, device: o.device, underruns, frames, lost, moved }),
+            Ok(Ok(o)) => Ok(Stream { stop, thread: Some(thread), format: o.format, mode, device: o.device, underruns, late, frames, lost, moved }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -305,6 +309,36 @@ unsafe fn init_client(device: &IMMDevice, src: &SourceFormat, mode: ShareMode, e
     }
 }
 
+/// Once a second: has the Windows default output changed? On a thread of its own, because Windows may take long to
+/// answer and the device thread must never wait.
+fn follow_default(opened_id: String, stop: Arc<AtomicBool>, moved: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new().name("audio-default".into()).spawn(move || {
+        com_init();
+        let Ok(en) = enumerator() else { return };
+        let mut n = 0u32;
+        while !stop.load(Ordering::Acquire) && !moved.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            n += 1;
+            if n % 10 != 0 {
+                continue;
+            }
+            // SAFETY: plain COM calls on this thread's own enumerator.
+            let now = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).map(|p| pwstr_take(p)) };
+            if now.is_some_and(|n| n != opened_id) {
+                moved.store(true, Ordering::Release);
+            }
+        }
+    });
+}
+
+/// Gives the calling thread (the decoder) the priority Windows keeps for audio, so a busy computer cannot starve it.
+/// Ends with the thread.
+pub fn audio_priority() {
+    let mut task = 0u32;
+    // SAFETY: no pointers but the local `task`.
+    let _ = unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut task) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     device_id: Option<String>,
@@ -314,7 +348,7 @@ fn run(
     tx: mpsc::Sender<Result<Opened, Error>>,
     flags: Flags,
 ) {
-    let Flags { stop, underruns, frames: frames_out, lost, moved } = flags;
+    let Flags { stop, underruns, late, frames: frames_out, lost, moved } = flags;
     com_init();
     let setup = unsafe {
         (|| -> Result<_, Error> {
@@ -326,10 +360,10 @@ fn run(
             let (client, format) = init_client(&device, &src, mode, event.0)?;
             let render: IAudioRenderClient = client.GetService().map_err(|e| Error::Device(hr_message(&e)))?;
             let buffer = client.GetBufferSize().map_err(|e| Error::Device(hr_message(&e)))?;
-            Ok((client, render, event, format, info, buffer, en))
+            Ok((client, render, event, format, info, buffer))
         })()
     };
-    let (client, render, event, format, info, buffer, en) = match setup {
+    let (client, render, event, format, info, buffer) = match setup {
         Ok(s) => s,
         Err(e) => {
             let _ = tx.send(Err(e));
@@ -337,7 +371,9 @@ fn run(
         }
     };
     let opened_id = info.id.clone();
-    let follow = device_id.is_none();
+    if device_id.is_none() {
+        follow_default(opened_id, stop.clone(), moved);
+    }
     let _ = tx.send(Ok(Opened { format, device: info }));
 
     let mut task = 0u32;
@@ -388,16 +424,7 @@ fn run(
             let pad = if mode == ShareMode::Shared { client.GetCurrentPadding()? } else { 0 };
             write(buffer - pad, true)?;
             client.Start()?;
-            let mut checked = std::time::Instant::now();
             while !stop.load(Ordering::Acquire) {
-                // once a second: following the Windows default, has it changed?
-                if follow && checked.elapsed() >= std::time::Duration::from_secs(1) {
-                    checked = std::time::Instant::now();
-                    let now = en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).map(|p| pwstr_take(p));
-                    if now.is_some_and(|n| n != opened_id) {
-                        moved.store(true, Ordering::Release);
-                    }
-                }
                 if WaitForSingleObject(event.0, 500) != WAIT_OBJECT_0 {
                     // a removed device stops signalling; asking it fails with "device invalidated"
                     client.GetCurrentPadding()?;
@@ -406,7 +433,13 @@ fn run(
                 let n = match mode {
                     // exclusive event mode: every event asks for one whole buffer
                     ShareMode::Exclusive => buffer,
-                    ShareMode::Shared => buffer - client.GetCurrentPadding()?,
+                    ShareMode::Shared => {
+                        let left = client.GetCurrentPadding()?;
+                        if left == 0 {
+                            late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        buffer - left
+                    }
                 };
                 if n > 0 {
                     write(n, false)?;
