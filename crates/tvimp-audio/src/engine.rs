@@ -176,10 +176,15 @@ impl Scope {
 
 impl Shared {
     fn position(&self) -> u64 {
+        self.place().1
+    }
+
+    /// The track the device is in and the frame of it. The decoder is ahead: around a join it is in the next one.
+    fn place(&self) -> (u64, u64) {
         let c = self.consumed.load(Ordering::Acquire);
         let m = self.markers.lock().unwrap();
         let mk = m.iter().rev().find(|k| k.out <= c).or(m.front()).copied();
-        mk.map_or(0, |k| k.src + (c.saturating_sub(k.out) as f64 * k.tempo) as u64)
+        mk.map_or((0, 0), |k| (k.track, k.src + (c.saturating_sub(k.out) as f64 * k.tempo) as u64))
     }
 }
 
@@ -332,6 +337,8 @@ struct Xf {
     /// track's gain until the fade is over).
     norm_b: f64,
     rel: f64,
+    /// Frame of the outgoing track the fade began at.
+    from: u64,
     /// Frames the fade lasts and has done.
     len: u64,
     done: u64,
@@ -339,11 +346,22 @@ struct Xf {
     b: Vec<i32>,
 }
 
+/// The track the decoder has just left, kept while the device still plays its end.
+struct Past {
+    dec: Decoder,
+    tag: u64,
+    mono: bool,
+    norm: f64,
+    /// How the track after it was joined.
+    crossfade_frames: u64,
+}
+
 struct Worker {
     dec: Decoder,
     /// The queued next track and the running crossfade into it.
     next: Option<Box<Next>>,
     xf: Option<Xf>,
+    past: Option<Past>,
     /// The last sound settings sent, the normalization the chain uses now, and one to switch to before the next block.
     dsp: Option<Params>,
     norm_cur: f64,
@@ -469,6 +487,7 @@ impl Worker {
             dec,
             next: None,
             xf: None,
+            past: None,
             dsp: None,
             norm_cur: 0.0,
             norm_switch: None,
@@ -541,15 +560,11 @@ impl Worker {
         let Some(s) = &self.stream else { return };
         if s.lost.load(Ordering::Acquire) {
             let name = s.device.name.clone();
-            let pos = self.shared.position();
-            self.close();
-            self.restart_at(pos);
+            self.close_here();
             self.set_playing(false);
             (self.events)(Event::DeviceLost(name));
         } else if s.moved.load(Ordering::Acquire) {
-            let pos = self.shared.position();
-            self.close();
-            self.restart_at(pos);
+            self.close_here();
             if !self.open() {
                 self.set_playing(false);
             }
@@ -559,9 +574,7 @@ impl Worker {
     /// A paused stream whose device went away is thrown away before playing again.
     fn drop_dead_stream(&mut self) {
         if self.stream.as_ref().is_some_and(|s| s.lost.load(Ordering::Acquire) || s.moved.load(Ordering::Acquire)) {
-            let pos = self.shared.position();
-            self.close();
-            self.restart_at(pos);
+            self.close_here();
         }
     }
 
@@ -593,9 +606,7 @@ impl Worker {
                 self.settings = s;
                 if self.stream_open() {
                     // reopen at the current position on the new device / mode
-                    let pos = self.shared.position();
-                    self.close();
-                    self.restart_at(pos);
+                    self.close_here();
                     if self.playing {
                         self.open();
                     }
@@ -670,15 +681,14 @@ impl Worker {
             PauseBehavior::Keep if self.stream_open() => self.shared.paused_output.store(true, Ordering::Release),
             _ => {
                 // the ring is lost with the stream: continue later exactly where the device stopped
-                let pos = self.shared.position();
-                self.close();
-                self.restart_at(pos);
+                self.close_here();
             }
         }
     }
 
     fn seek(&mut self, frame: u64) {
-        let frame = self.dec.total_frames().map_or(frame, |t| frame.min(t));
+        let (track, _) = self.shared.place();
+        let frame = self.totals.get(&track).map_or(frame, |t| frame.min(*t));
         self.restart_at(frame);
         if self.stream_open() {
             // decode the new spot first, so the ring is refilled right after the flush
@@ -700,26 +710,90 @@ impl Worker {
         }
     }
 
-    /// Decoder to `frame`, nothing queued; the position reads `frame` from now on.
+    /// Closes the device; playing again goes on exactly from here.
+    fn close_here(&mut self) {
+        let (track, frame) = self.shared.place();
+        self.close();
+        self.restart_in(track, frame, true);
+    }
+
+    /// Goes on from where the device is, with nothing queued.
+    fn restart_here(&mut self) {
+        let (track, frame) = self.shared.place();
+        self.restart_in(track, frame, true);
+    }
+
+    /// Goes on at `frame` of the track the device is in; the position reads `frame` from now on.
     fn restart_at(&mut self, frame: u64) {
+        let (track, _) = self.shared.place();
+        self.restart_in(track, frame, false);
+    }
+
+    /// `track` is the one that is heard. Around a join the decoder may be in the next one already, or in a crossfade of
+    /// both; `keep_fade`: a crossfade the device is in goes on from there (a seek ends it).
+    fn restart_in(&mut self, track: u64, frame: u64, keep_fade: bool) {
         self.pending.clear();
         self.carry.clear();
+        // the normalization to go on with, when it is not the one the chain has
+        let mut norm = None;
         if let Some(mut xf) = self.xf.take() {
-            let _ = xf.dec.seek(0);
-            self.next = Some(Box::new(Next { decoder: xf.dec, tag: xf.tag, crossfade_frames: xf.crossfade_frames, norm_db: xf.norm_b }));
+            if xf.tag != track {
+                // the fade was only decoded ahead: it comes again at the end of this track
+                let _ = xf.dec.seek(0);
+                self.requeue(Next { decoder: xf.dec, tag: xf.tag, crossfade_frames: xf.crossfade_frames, norm_db: xf.norm_b });
+            } else if keep_fade && frame < xf.len {
+                if let Err(e) = xf.dec.seek(frame) {
+                    (self.events)(Event::Error(e.to_string()));
+                }
+                xf.done = frame;
+                xf.a.clear();
+                xf.b.clear();
+                self.xf = Some(xf);
+            } else {
+                self.dec = xf.dec;
+                self.mono = xf.mono;
+                self.cur_tag = xf.tag;
+                norm = Some(xf.norm_b);
+            }
+        } else if let Some(past) = self.past.take_if(|p| p.tag == track && track != self.cur_tag) {
+            let mut dec = std::mem::replace(&mut self.dec, past.dec);
+            let _ = dec.seek(0);
+            let norm_db = self.norm_switch.take().unwrap_or(self.norm_cur);
+            self.requeue(Next { decoder: dec, tag: self.cur_tag, crossfade_frames: past.crossfade_frames, norm_db });
+            self.mono = past.mono;
+            self.cur_tag = past.tag;
+            norm = Some(past.norm);
         }
-        if let Err(e) = self.dec.seek(frame) {
+        self.past = None;
+        // in a crossfade that goes on, the outgoing track is at the same moment of the fade
+        let own = self.xf.as_ref().map_or(frame, |x| x.from + frame);
+        if let Err(e) = self.dec.seek(own) {
             (self.events)(Event::Error(e.to_string()));
         }
         if let Some(c) = &mut self.chain {
             // reverb / echo tails and the time-stretch history belong to the old spot
             c.reset();
+            if self.xf.is_some() {
+                c.hold(true);
+            }
+        }
+        if let Some(n) = norm {
+            self.norm_switch = None;
+            self.set_norm(n);
         }
         self.out_written = 0;
-        *self.shared.markers.lock().unwrap() = VecDeque::from([Marker { out: 0, src: frame, tempo: 1.0, track: self.cur_tag }]);
+        let track = self.xf.as_ref().map_or(self.cur_tag, |x| x.tag);
+        *self.shared.markers.lock().unwrap() = VecDeque::from([Marker { out: 0, src: frame, tempo: 1.0, track }]);
         self.shared.consumed.store(0, Ordering::Release);
         self.shared.eof.store(false, Ordering::Release);
         self.ended = false;
+    }
+
+    /// A track the decoder had already begun is the next one again (unless another one was chosen meanwhile).
+    fn requeue(&mut self, next: Next) {
+        if self.next.is_none() {
+            self.next = Some(Box::new(next));
+        }
     }
 
     /// Decode until the ring holds `fill_target` (or the file ends).
@@ -761,6 +835,9 @@ impl Worker {
             }
             m.front().map_or(self.device_track, |k| k.track)
         };
+        if self.past.as_ref().is_some_and(|p| p.tag != track) {
+            self.past = None;
+        }
         if track != self.device_track {
             self.device_track = track;
             self.shared.total.store(self.totals.get(&track).copied().unwrap_or(u64::MAX), Ordering::Release);
@@ -838,6 +915,7 @@ impl Worker {
                     crossfade_frames: n.crossfade_frames,
                     norm_b: n.norm_db,
                     rel,
+                    from: self.dec.position(),
                     len: left,
                     done: 0,
                     a: Vec::new(),
@@ -897,9 +975,7 @@ impl Worker {
                 let xf = self.xf.take().expect("crossfade");
                 self.carry_src = xf.dec.position().saturating_sub((xf.b.len() / ch) as u64);
                 self.carry = xf.b;
-                self.dec = xf.dec;
-                self.mono = xf.mono;
-                self.cur_tag = xf.tag;
+                self.leave(xf.dec, xf.mono, xf.tag, xf.crossfade_frames);
                 self.norm_switch = Some(xf.norm_b);
             }
             if n == 0 && self.xf.is_none() && self.carry.is_empty() {
@@ -929,15 +1005,22 @@ impl Worker {
             // gapless: the queued track takes over when the device can play it as it is
             if self.next.as_ref().is_some_and(|n| self.compatible(&n.decoder)) {
                 let n = self.next.take().expect("checked above");
-                self.mono = n.decoder.info().channels == 1;
-                self.dec = n.decoder;
-                self.cur_tag = n.tag;
+                let mono = n.decoder.info().channels == 1;
+                self.leave(n.decoder, mono, n.tag, n.crossfade_frames);
                 // gapless: the old track's last block is already processed, this track's first one is next
                 self.set_norm(n.norm_db);
                 continue;
             }
             return Ok(None);
         }
+    }
+
+    /// The decoder moves on to the next track; the device still plays the end of this one.
+    fn leave(&mut self, dec: Decoder, mono: bool, tag: u64, crossfade_frames: u64) {
+        let dec = std::mem::replace(&mut self.dec, dec);
+        self.past = Some(Past { dec, tag: self.cur_tag, mono: self.mono, norm: self.norm_cur, crossfade_frames });
+        self.mono = mono;
+        self.cur_tag = tag;
     }
 
     /// The chain's normalization, at once (no glide: it changes exactly at a track boundary).
@@ -1017,8 +1100,7 @@ impl Worker {
                 // e.g. the device cannot run at the file's rate: let the system mixer resample instead of silence
                 let reason = e.to_string();
                 // the ring went with the failed closure: requeue from the current position
-                let pos = self.shared.position();
-                self.restart_at(pos);
+                self.restart_here();
                 self.pump();
                 let (mut p2, c2) = ring(ring_samples(&info));
                 let n = p2.push(&self.pending);
@@ -1389,5 +1471,120 @@ mod tests {
         assert_eq!(seen[0], None, "nothing new to say");
         assert_eq!(seen[1], Some(Fidelity::LossySource));
         assert!(matches!(&seen[2], Some(Fidelity::NotBitPerfect(r)) if r.contains("24-bit")));
+    }
+
+    /// A 16-bit stereo WAV in which every frame is different, to tell exactly where playback goes on.
+    fn numbered(name: &str, frames: u32, first: i32) -> std::path::PathBuf {
+        let p = wav(name, frames, 0, 44100);
+        let mut b = std::fs::read(&p).unwrap();
+        for f in 0..frames as usize {
+            // about 4000 steps of 3, so that a place is unique within any stretch the tests compare
+            let v = ((first + f as i32 * 3) % 12_000) as i16;
+            b[44 + f * 4..46 + f * 4].copy_from_slice(&v.to_le_bytes());
+            b[46 + f * 4..48 + f * 4].copy_from_slice(&(-v).to_le_bytes());
+        }
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    /// Two tracks of 100 000 frames joined over `fade` frames, stopped while the device is at output frame `at` and the
+    /// decoder 100 ms ahead of it.
+    fn stopped_at(fade: u64, at: u64) -> (Worker, Vec<i32>) {
+        let a = numbered(&format!("stop-a-{fade}-{at}"), 100_000, 0);
+        let b = numbered(&format!("stop-b-{fade}-{at}"), 100_000, 5_000);
+        let make = || {
+            let mut w = worker(&a);
+            w.settings.mode = ShareMode::Shared;
+            w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 7, crossfade_frames: fade, norm_db: 0.0 }));
+            w
+        };
+        let (_, _, whole) = drain(&mut make());
+        let mut w = make();
+        while w.out_written < at + 4410 {
+            w.decode_more();
+        }
+        w.shared.consumed.store(at, Ordering::Release);
+        (w, whole)
+    }
+
+    /// Pause and play again, or another output device: the music goes on with the very next sample, also inside a
+    /// crossfade and when the decoder is already in the next track (it used to go on in the wrong track).
+    #[test]
+    fn a_pause_goes_on_where_it_was() {
+        // in the middle of a fade, after it; before, at and after a gapless join
+        for (fade, at) in [(20_000, 85_000), (20_000, 90_000), (20_000, 130_000), (0, 60_000), (0, 98_000), (0, 100_000), (0, 100_500)] {
+            let (mut w, whole) = stopped_at(fade, at);
+            w.restart_here();
+            let (_, tracks, rest) = drain(&mut w);
+            let from = at as usize * 2;
+            let wrong = rest.iter().zip(&whole[from..]).position(|(x, y)| x != y);
+            assert_eq!((wrong, rest.len()), (None, whole.len() - from), "fade {fade}, paused at {at}");
+            assert_eq!(tracks.last(), Some(&7));
+        }
+    }
+
+    /// Paused before a fade, also when it was decoded already: the old track goes on and the fade comes at its end (it
+    /// begins with a decoded block, so its length may differ by one).
+    #[test]
+    fn a_pause_before_a_fade_keeps_the_fade() {
+        for at in [60_000, 78_000, 80_500] {
+            let (mut w, whole) = stopped_at(20_000, at);
+            w.restart_here();
+            assert_eq!((w.cur_tag, w.dec.position()), (0, at));
+            let (frames, tracks, rest) = drain(&mut w);
+            let from = at as usize * 2;
+            let same = 80_000usize.saturating_sub(at as usize) * 2;
+            assert_eq!(rest[..same], whole[from..from + same], "paused at {at}");
+            assert!((whole.len() / 2 - at as usize).abs_diff(frames) < 4096, "paused at {at}: {frames}");
+            assert!(tracks.starts_with(&[0]) || at == 80_500);
+            assert_eq!(tracks.last(), Some(&7));
+        }
+    }
+
+    /// The last 100 ms of a fade: the decoder is through, only the new track goes on (the old one is as good as silent).
+    #[test]
+    fn a_pause_at_the_end_of_a_fade_goes_on_in_the_new_track() {
+        let (mut w, _) = stopped_at(20_000, 98_000);
+        let (track, pos) = w.shared.place();
+        assert!(track == 7 && pos > 17_000 && w.xf.is_none());
+        w.restart_here();
+        assert_eq!((w.cur_tag, w.dec.position()), (7, pos));
+    }
+
+    /// A seek moves within the track that is heard and ends a fade.
+    #[test]
+    fn a_seek_stays_in_the_track_that_is_heard() {
+        // (fade, device at, heard track, frames left after a seek to 50 000)
+        for (fade, at, track, left) in [(20_000, 90_000, 7, 50_000), (0, 98_000, 0, 150_000), (0, 100_500, 7, 50_000), (20_000, 78_000, 0, 130_000)] {
+            let (mut w, _) = stopped_at(fade, at);
+            w.seek(50_000);
+            assert_eq!(w.shared.place(), (track, 50_000));
+            let (frames, tracks, _) = drain(&mut w);
+            assert_eq!(tracks[0], track, "fade {fade}, device at {at}");
+            assert!(frames >= left && frames - left < if fade > 0 { 4096 } else { 1 }, "fade {fade}, device at {at}: {frames}");
+            assert_eq!(tracks.last(), Some(&7));
+        }
+    }
+
+    /// Each track keeps its own normalization when playback goes back over a join.
+    #[test]
+    fn going_back_over_a_join_brings_the_normalization_back() {
+        let a = numbered("norm-back-a", 100_000, 0);
+        let b = numbered("norm-back-b", 100_000, 0);
+        let mut w = worker(&a);
+        w.dsp = Some(Params { norm_db: -3.0, ..Params::default() });
+        w.set_norm(-3.0);
+        w.next = Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 7, crossfade_frames: 0, norm_db: -9.0 }));
+        while w.out_written < 104_000 {
+            w.decode_more();
+        }
+        assert_eq!(w.norm_cur, -9.0);
+        w.shared.consumed.store(99_000, Ordering::Release);
+        w.restart_here();
+        assert_eq!((w.cur_tag, w.norm_cur), (0, -3.0));
+        while w.out_written < 5_000 {
+            w.decode_more();
+        }
+        assert_eq!((w.cur_tag, w.norm_cur), (7, -9.0));
     }
 }

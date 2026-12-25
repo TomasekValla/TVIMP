@@ -639,6 +639,13 @@ impl Playback {
         true
     }
 
+    /// Test harness: the place in the queue, seconds, inside a crossfade, the engine's rate, sent bit-perfect.
+    pub fn probe(&self) -> (Option<usize>, f64, bool, u32, bool) {
+        let rate = self.engine.as_ref().map_or(0, |e| e.info().rate);
+        let exact = self.status.as_ref().is_some_and(|s| s.fidelity == Fidelity::BitPerfect);
+        (self.pos, self.position_secs(), self.xf.is_some(), rate, exact)
+    }
+
     /// Test harness: the crossfade bookkeeping in one line.
     pub fn xf_debug(&self) -> String {
         format!(
@@ -971,6 +978,8 @@ impl Playback {
     }
 
     pub fn seek_secs(&mut self, s: f64) {
+        // a seek ends a crossfade, the bar shows the new track alone
+        self.end_xf();
         if let Some(e) = &self.engine {
             e.seek((s.max(0.0) * e.info().rate as f64) as u64);
         }
@@ -1085,9 +1094,23 @@ impl Playback {
     }
 
     pub fn reopen_output(&mut self) {
-        if let Some(e) = &self.engine {
-            e.set_output(output_settings());
+        let Some(e) = &self.engine else { return };
+        // Normal output converts a track that joins at another rate, and mixes in a crossfade. Bit-perfect does neither:
+        // such a track starts again from its file, at the same place
+        let own = self.current.and_then(track).and_then(|t| t.rate);
+        let changed = self.xf.is_some() || own.is_some_and(|r| r != e.info().rate);
+        if crate::output::bit_perfect() && changed {
+            if let Some(t) = self.current {
+                let (at, playing) = (self.position_secs(), e.is_playing());
+                self.pending_seek = Some((t, at));
+                // still the same listen: neither logged nor counted twice
+                let listen = (std::mem::take(&mut self.listened), self.listen_started, self.counted);
+                self.load(t, playing);
+                (self.listened, self.listen_started, self.counted) = listen;
+                return;
+            }
         }
+        e.set_output(output_settings());
     }
 
     fn start_tick(&mut self) {

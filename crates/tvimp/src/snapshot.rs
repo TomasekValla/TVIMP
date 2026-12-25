@@ -1307,6 +1307,65 @@ start,seen,pos,end
 /// The same idea in a real window (the GPU renderer the app uses): `TVIMP.exe --live-snapshots <dir>`. The window opens
 /// without taking focus at `TVIMP_SNAP_POS` (physical "x,y", default 40,40), steps through
 /// a few states, saves each with `Window::take_snapshot` and quits.
+/// Pause, seek and a change of the output inside and after a crossfade, in the real app on a real device
+/// (TVIMP_SNAP_PAUSE=1; the folder needs three tracks of 15 s or more, the second one at another sample rate, the settings
+/// a crossfade of 4 s without "smart").
+fn pause_script(step: usize, since: f64, ui: &crate::MainWindow, seen: &Cell<f64>) -> Option<bool> {
+    let pb = crate::player::get()?;
+    let (pos, at, fading, rate, exact) = pb.borrow().probe();
+    let playing = pb.borrow().is_playing();
+    let near_end = || {
+        let d = pb.borrow().duration_secs();
+        pb.borrow_mut().seek_secs(d - 6.0);
+    };
+    let check = |what: &str, ok: bool| {
+        println!("pause live: {what}: {} (track {pos:?} at {at:.2} s, fading {fading}, {rate} Hz, bit-perfect {exact}, playing {playing})", if ok { "OK" } else { "FAILED" });
+    };
+    let went_on = |by: f64| (at - seen.get() - by).abs() < 0.5;
+    match step {
+        0 => crate::player::play_from_view(0),
+        1 if since < 1.0 => return None,
+        1 => near_end(),
+        // 1.5 s into the fade: pause
+        2 if !(fading && at > 1.5) => return (since > 9.0).then(|| check("a crossfade began", false)).map(|_| false),
+        2 => {
+            seen.set(at);
+            pb.borrow_mut().toggle();
+        }
+        3 if since < 1.0 => return None,
+        3 => {
+            check("paused in the crossfade", !playing && pos == Some(1) && went_on(0.0));
+            pb.borrow_mut().toggle();
+        }
+        4 if since < 1.0 => return None,
+        4 => check("goes on in the new track, still fading", playing && pos == Some(1) && fading && went_on(1.0)),
+        5 if since < 3.0 => return None,
+        // the second track plays converted to the first one's rate; bit-perfect must use its own
+        5 => {
+            check("the fade is over", playing && pos == Some(1) && !fading && went_on(4.0));
+            seen.set(at);
+            ui.invoke_set_bit_perfect(true);
+        }
+        6 if since < 1.5 => return None,
+        6 => {
+            check("bit-perfect at the track's own rate", playing && pos == Some(1) && rate == 48_000 && exact && went_on(1.5));
+            ui.invoke_set_bit_perfect(false);
+        }
+        7 if since < 1.0 => return None,
+        7 => near_end(),
+        // a seek inside the next fade
+        8 if !(fading && at > 1.5) => return (since > 9.0).then(|| check("the next crossfade began", false)).map(|_| false),
+        8 => {
+            seen.set(at);
+            pb.borrow_mut().seek_by(5.0);
+        }
+        9 if since < 1.0 => return None,
+        9 => check("a seek stays in the new track and ends the fade", playing && pos == Some(2) && !fading && went_on(6.0)),
+        _ => return Some(false),
+    }
+    Some(true)
+}
+
 pub fn run_live(out: &Path) {
     let _ = std::fs::create_dir_all(out);
     let (px, py) = std::env::var("TVIMP_SNAP_POS")
@@ -1631,6 +1690,29 @@ pub fn run_live(out: &Path) {
     let step = Rc::new(Cell::new(0usize));
     let timer = slint::Timer::default();
     let app2 = app.clone();
+    if std::env::var_os("TVIMP_SNAP_PAUSE").is_some() {
+        if let Some(dir) = &folder {
+            app.borrow_mut().show_folder(dir, true);
+        }
+        let (weak, seen) = (ui.as_weak(), Cell::new(0.0));
+        let began = Cell::new(std::time::Instant::now());
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match pause_script(step.get(), began.get().elapsed().as_secs_f64(), &ui, &seen) {
+                Some(true) => {
+                    step.set(step.get() + 1);
+                    began.set(std::time::Instant::now());
+                }
+                Some(false) => drop(slint::quit_event_loop()),
+                None => {}
+            }
+        });
+        slint::run_event_loop().expect("run");
+        let _ = ui.hide();
+        crate::player::shutdown();
+        app.borrow().scanner.shutdown();
+        return;
+    }
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(1500), move || {
         let Some(ui) = weak.upgrade() else { return };
         let n = step.get();
