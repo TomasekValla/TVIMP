@@ -369,6 +369,70 @@ fn mode_set(h: &mut Harness, ui: &crate::MainWindow) {
     h.advance(500);
 }
 
+/// Playlists: a CSV export (TVIMP_SNAP_CSV) imported, its page and what is missing, imported again, files that got other
+/// names. Set TVIMP_CONFIG_DIR: the playlist is written there.
+fn playlists_set(h: &mut Harness, ui: &crate::MainWindow, app: &Rc<RefCell<crate::ui::App>>) {
+    let check = |what: &str, ok: bool| println!("playlists {what}: {}", if ok { "OK" } else { "MISMATCH" });
+    let Some(csv) = std::env::var_os("TVIMP_SNAP_CSV").map(PathBuf::from) else {
+        println!("playlists: TVIMP_SNAP_CSV is not set");
+        return;
+    };
+    let shared = app.borrow().scanner.shared.clone();
+    h.shot("playlists-before");
+    let n0 = app.borrow().playlists.len();
+    let t0 = std::time::Instant::now();
+    app.borrow_mut().import_playlists(std::slice::from_ref(&csv));
+    println!("playlists import: {:.1} ms, {}", t0.elapsed().as_secs_f64() * 1000.0, ui.get_toast());
+    h.settle(700);
+    h.shot("playlists-imported");
+    check("one more", app.borrow().playlists.len() == n0 + 1);
+    let at = app.borrow().playlists.len() - 1;
+    let shown = app.borrow().view_tracks.clone();
+    check("in its own order", app.borrow().playlists[at].tracks(&shared.lib.read().unwrap()) == shown && !shown.is_empty());
+    h.advance(3000);
+    for (w, hh) in [(1920, 1080), (1366, 768), (1100, 680)] {
+        h.resize(w, hh);
+        h.settle(400);
+        h.shot(&format!("playlists-{w}"));
+    }
+    h.resize(1920, 1080);
+    let missing = ui.get_hero_missing();
+    println!("playlists: {} shown, {missing} missing", shown.len());
+    if missing > 0 {
+        ui.invoke_hero_action("missing".into());
+        h.advance(400);
+        h.shot("playlists-missing");
+        ui.invoke_dlg_cancel();
+        h.advance(300);
+    }
+    // imported again: the same playlist, nothing doubled
+    let before = app.borrow().playlists[at].entries.clone();
+    // this time dropped on the window
+    crate::handover::dropped(csv);
+    h.advance(600);
+    println!("playlists again: {}", ui.get_toast());
+    check("a dropped table is a playlist, not music", ui.get_toast().starts_with("Playlist updated"));
+    check("updated, not doubled", app.borrow().playlists.len() == n0 + 1 && app.borrow().playlists[at].entries == before);
+    // what the file says is what the app has
+    let file = app.borrow().playlists[at].file.clone();
+    check("the file holds it all", crate::playlists::read(&file).is_some_and(|p| p.entries == before));
+    // every file has another name since: found again
+    let mut p = app.borrow().playlists[at].clone();
+    for e in p.entries.iter_mut().filter(|e| !e.path.is_empty()) {
+        e.path.push_str(".old");
+    }
+    let t0 = std::time::Instant::now();
+    let changed = crate::playlists::settle_one(&mut p, &shared.lib.read().unwrap(), &mut None);
+    println!("playlists found again in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    check("renamed files", changed && p.tracks(&shared.lib.read().unwrap()) == shown);
+    // elsewhere: the sidebar no longer marks it
+    let root = app.borrow().cfg.roots.first().cloned().unwrap_or_default();
+    app.borrow_mut().show_folder(&root, true);
+    h.settle(400);
+    check("the mark moves on", ui.get_playlists().iter().all(|r| !r.selected) && ui.get_hero_missing() == 0);
+    h.shot("playlists-left");
+}
+
 /// The full screen's sound column: preamp, headphone profiles and dynamics, empty and in use.
 fn tone_set(h: &mut Harness, ui: &crate::MainWindow) {
     crate::sound_file::start();
@@ -520,6 +584,7 @@ pub fn run(out: &Path) {
                 "mode" => mode_set(&mut h, &ui),
                 "light" => light_set(&mut h, &ui),
                 "graph" => graph_set(&mut h, &ui, &app),
+                "playlists" => playlists_set(&mut h, &ui, &app),
                 other => println!("no such set: {other}"),
             }
         }

@@ -145,8 +145,8 @@ fn track_action(app: &Rc<RefCell<App>>, t: usize, id: &str) {
                 if let Some(pl) = a.playlists.get_mut(i) {
                     for p in &paths {
                         let p = p.to_string_lossy();
-                        if let Some(k) = pl.paths.iter().position(|x| *x == p) {
-                            pl.paths.remove(k);
+                        if let Some(k) = pl.entries.iter().position(|x| x.path == p) {
+                            pl.entries.remove(k);
                         }
                     }
                     let _ = crate::playlists::save(pl);

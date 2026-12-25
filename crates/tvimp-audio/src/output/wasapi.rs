@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::core::{HRESULT, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName};
@@ -162,6 +163,7 @@ fn wave_format(rate: u32, channels: u16, container_bytes: u16, valid_bits: u16, 
 /// A running output stream; dropping it stops playback and releases the device.
 pub struct Stream {
     stop: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     pub format: DeviceFormat,
     pub mode: ShareMode,
@@ -187,9 +189,17 @@ impl Drop for Stream {
     }
 }
 
+impl Stream {
+    /// Ends the stream after the device has played everything it was given (dropping it cuts the last blocks off).
+    pub fn finish(self) {
+        self.drain.store(true, Ordering::Release);
+    }
+}
+
 /// What the device thread reports back.
 struct Flags {
     stop: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
     late: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
@@ -208,20 +218,21 @@ impl Stream {
     /// whether to fall back to shared mode.
     pub fn open(device_id: Option<&str>, src: &SourceFormat, mode: ShareMode, fill: Fill) -> Result<Stream, Error> {
         let stop = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(AtomicBool::new(false));
         let underruns = Arc::new(AtomicU64::new(0));
         let late = Arc::new(AtomicU64::new(0));
         let frames = Arc::new(AtomicU64::new(0));
         let lost = Arc::new(AtomicBool::new(false));
         let moved = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let flags = Flags { stop: stop.clone(), underruns: underruns.clone(), late: late.clone(), frames: frames.clone(), lost: lost.clone(), moved: moved.clone() };
+        let flags = Flags { stop: stop.clone(), drain: drain.clone(), underruns: underruns.clone(), late: late.clone(), frames: frames.clone(), lost: lost.clone(), moved: moved.clone() };
         let (id, src) = (device_id.map(str::to_owned), src.clone());
         let thread = std::thread::Builder::new()
             .name("audio-out".into())
             .spawn(move || run(id, src, mode, fill, tx, flags))
             .map_err(|e| Error::Device(e.to_string()))?;
         match rx.recv() {
-            Ok(Ok(o)) => Ok(Stream { stop, thread: Some(thread), format: o.format, mode, device: o.device, underruns, late, frames, lost, moved }),
+            Ok(Ok(o)) => Ok(Stream { stop, drain, thread: Some(thread), format: o.format, mode, device: o.device, underruns, late, frames, lost, moved }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -348,7 +359,7 @@ fn run(
     tx: mpsc::Sender<Result<Opened, Error>>,
     flags: Flags,
 ) {
-    let Flags { stop, underruns, late, frames: frames_out, lost, moved } = flags;
+    let Flags { stop, drain, underruns, late, frames: frames_out, lost, moved } = flags;
     com_init();
     let setup = unsafe {
         (|| -> Result<_, Error> {
@@ -424,15 +435,24 @@ fn run(
             let pad = if mode == ShareMode::Shared { client.GetCurrentPadding()? } else { 0 };
             write(buffer - pad, true)?;
             client.Start()?;
+            let mut woke = Instant::now();
             while !stop.load(Ordering::Acquire) {
                 if WaitForSingleObject(event.0, 500) != WAIT_OBJECT_0 {
                     // a removed device stops signalling; asking it fails with "device invalidated"
                     client.GetCurrentPadding()?;
                     continue;
                 }
+                let since = woke.elapsed();
+                woke = Instant::now();
                 let n = match mode {
-                    // exclusive event mode: every event asks for one whole buffer
-                    ShareMode::Exclusive => buffer,
+                    // exclusive event mode: every event asks for one whole buffer. The device holds two, so after two
+                    // buffers' time without a new one it has run dry.
+                    ShareMode::Exclusive => {
+                        if since.as_secs_f64() > 2.0 * buffer as f64 / format.rate as f64 {
+                            late.fetch_add(1, Ordering::Relaxed);
+                        }
+                        buffer
+                    }
                     ShareMode::Shared => {
                         let left = client.GetCurrentPadding()?;
                         if left == 0 {
@@ -443,6 +463,25 @@ fn run(
                 };
                 if n > 0 {
                     write(n, false)?;
+                }
+            }
+            if drain.load(Ordering::Acquire) {
+                match mode {
+                    // the device plays one buffer while it holds the next: two more (silent) ones push the music out
+                    ShareMode::Exclusive => {
+                        for _ in 0..2 {
+                            if WaitForSingleObject(event.0, 100) != WAIT_OBJECT_0 {
+                                break;
+                            }
+                            write(buffer, true)?;
+                        }
+                    }
+                    ShareMode::Shared => {
+                        let start = Instant::now();
+                        while client.GetCurrentPadding()? > 0 && start.elapsed() < Duration::from_millis(200) {
+                            WaitForSingleObject(event.0, 10);
+                        }
+                    }
                 }
             }
             client.Stop()?;

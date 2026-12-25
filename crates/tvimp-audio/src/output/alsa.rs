@@ -31,6 +31,7 @@ struct Lib {
     pcm_close: unsafe extern "C" fn(Pcm) -> c_int,
     pcm_prepare: unsafe extern "C" fn(Pcm) -> c_int,
     pcm_drop: unsafe extern "C" fn(Pcm) -> c_int,
+    pcm_drain: unsafe extern "C" fn(Pcm) -> c_int,
     pcm_writei: unsafe extern "C" fn(Pcm, *const c_void, c_ulong) -> c_long,
     pcm_recover: unsafe extern "C" fn(Pcm, c_int, c_int) -> c_int,
     hw_malloc: unsafe extern "C" fn(*mut HwParams) -> c_int,
@@ -77,6 +78,7 @@ unsafe fn load() -> Result<Lib, libloading::Error> {
             pcm_close: sym!(b"snd_pcm_close\0"),
             pcm_prepare: sym!(b"snd_pcm_prepare\0"),
             pcm_drop: sym!(b"snd_pcm_drop\0"),
+            pcm_drain: sym!(b"snd_pcm_drain\0"),
             pcm_writei: sym!(b"snd_pcm_writei\0"),
             pcm_recover: sym!(b"snd_pcm_recover\0"),
             hw_malloc: sym!(b"snd_pcm_hw_params_malloc\0"),
@@ -237,6 +239,7 @@ pub fn set_endpoint_volume(_device_id: Option<&str>, _level: f32) {}
 /// A running output stream; dropping it stops playback and releases the device.
 pub struct Stream {
     stop: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     pub format: DeviceFormat,
     pub mode: ShareMode,
@@ -249,6 +252,13 @@ pub struct Stream {
     pub lost: Arc<AtomicBool>,
     /// Never set here: PipeWire moves the default stream to a new output by itself.
     pub moved: Arc<AtomicBool>,
+}
+
+impl Stream {
+    /// Ends the stream after the card has played everything it was given (dropping it cuts the last ~100 ms off).
+    pub fn finish(self) {
+        self.drain.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Stream {
@@ -285,11 +295,12 @@ impl Stream {
         };
         let (pcm, format, period) = unsafe { open_pcm(l, &pcm_name, src, mode)? };
         let stop = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(AtomicBool::new(false));
         let underruns = Arc::new(AtomicU64::new(0));
         let late = Arc::new(AtomicU64::new(0));
         let frames = Arc::new(AtomicU64::new(0));
         let lost = Arc::new(AtomicBool::new(false));
-        let (st, un, la, fr, lo) = (stop.clone(), underruns.clone(), late.clone(), frames.clone(), lost.clone());
+        let (st, dr, un, la, fr, lo) = (stop.clone(), drain.clone(), underruns.clone(), late.clone(), frames.clone(), lost.clone());
         let handle = Handle(pcm);
         let (tx, rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -297,11 +308,11 @@ impl Stream {
             .spawn(move || {
                 let handle = handle;
                 let _ = tx.send(());
-                run(l, handle.0, format, period, fill, st, un, la, fr, lo);
+                run(l, handle.0, format, period, fill, st, dr, un, la, fr, lo);
             })
             .map_err(|e| Error::Device(e.to_string()))?;
         let _ = rx.recv();
-        Ok(Stream { stop, thread: Some(thread), format, mode, device, underruns, late, frames, lost, moved: Arc::default() })
+        Ok(Stream { stop, drain, thread: Some(thread), format, mode, device, underruns, late, frames, lost, moved: Arc::default() })
     }
 }
 
@@ -396,7 +407,7 @@ fn alsa_format(bytes: u16, valid: u16) -> c_int {
 pub fn audio_priority() {}
 
 #[allow(clippy::too_many_arguments)]
-fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, stop: Arc<AtomicBool>, underruns: Arc<AtomicU64>, late: Arc<AtomicU64>, frames: Arc<AtomicU64>, lost: Arc<AtomicBool>) {
+fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, stop: Arc<AtomicBool>, drain: Arc<AtomicBool>, underruns: Arc<AtomicU64>, late: Arc<AtomicU64>, frames: Arc<AtomicU64>, lost: Arc<AtomicBool>) {
     let ch = format.channels as usize;
     let mut samples = vec![0i32; period * ch];
     let mut bytes = vec![0u8; period * ch * format.container_bytes as usize];
@@ -435,6 +446,9 @@ fn run(l: &Lib, pcm: Pcm, format: DeviceFormat, period: usize, mut fill: Fill, s
         frames.fetch_add(period as u64, Ordering::Relaxed);
     }
     unsafe {
+        if drain.load(Ordering::Acquire) && !lost.load(Ordering::Acquire) {
+            (l.pcm_drain)(pcm);
+        }
         (l.pcm_drop)(pcm);
         (l.pcm_close)(pcm);
     }

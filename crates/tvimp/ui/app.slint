@@ -1079,6 +1079,8 @@ export component MainWindow inherits Window {
     property <length> drag-dy;
     property <int> drag-target: clamp(root.drag-row + round(root.drag-dy / root.row-h), 1, root.tracks.length - 1);
     in property <int> hero-kind;
+    // a playlist's songs that the library does not have
+    in property <int> hero-missing;
     in property <int> nav-active: 1;
 
     // ---- layout of the centre (cards / rows); Rust is told which rows are on screen
@@ -1101,7 +1103,7 @@ export component MainWindow inherits Window {
     property <length> center-w-now: mid.width - 56px;
     property <length> center-w: 0px;
     // the hero's buttons without their words, so the row fits
-    property <bool> hero-short: center-w < (wrapped-period >= 0 ? 1080px : artist-tab >= 0 ? 960px : 860px);
+    property <bool> hero-short: center-w < (wrapped-period >= 0 ? 1080px : artist-tab >= 0 || hero-missing > 0 ? 960px : 860px);
     property <bool> hero-tiny: center-w < 640px;
     changed center-w-now => {
         if root.center-w != root.center-w-now {
@@ -1307,7 +1309,7 @@ export component MainWindow inherits Window {
                         background: @linear-gradient(180deg, Theme.panel.transparentize(1) 0%, Theme.panel 100%);
                     }
                     }
-                    SectionHead { text: "PLAYLISTS"; icon: Icons.plus; tip: "New playlist"; icon2: Icons.folder-input; tip2: "Import playlists (M3U)"; clicked => { root.new-playlist(); } clicked2 => { root.import-playlist(); } }
+                    SectionHead { text: "PLAYLISTS"; icon: Icons.plus; tip: "New playlist"; icon2: Icons.folder-input; tip2: "Import playlists (Spotify CSV, M3U)"; clicked => { root.new-playlist(); } clicked2 => { root.import-playlist(); } }
                     Flickable {
                         height: min(pl-col.preferred-height, root.side-list-max);
                         viewport-height: pl-col.preferred-height;
@@ -1597,6 +1599,7 @@ export component MainWindow inherits Window {
                                             if root.hero-kind == 0 && root.has-subs: ToggleBtn { text: root.hero-short ? "Unbox" : "Unbox subfolders"; on: root.flatten; clicked => { root.toggle-flatten(); } }
                                             if root.hero-kind == 2: Btn { text: "Save as playlist"; short: root.hero-short; icon: Icons.save; clicked => { root.hero-action("save-queue"); } }
                                             if root.hero-kind == 2: Btn { text: "Clear queue"; short: root.hero-short; icon: Icons.x; clicked => { root.hero-action("clear"); } }
+                                            if root.hero-kind == 3 && root.hero-missing > 0: Btn { text: root.hero-missing + " missing"; short: root.hero-short; icon: Icons.info; clicked => { root.hero-action("missing"); } }
                                             if root.hero-kind == 3: Btn { text: "Rename"; short: root.hero-short; icon: Icons.pencil; clicked => { root.hero-action("rename"); } }
                                             if root.hero-kind == 3: Btn { text: "Export"; short: root.hero-short; icon: Icons.external-link; clicked => { root.hero-action("export"); } }
                                             if root.hero-kind == 3: Btn { text: "Delete"; short: root.hero-short; icon: Icons.trash-2; clicked => { root.hero-action("delete"); } }

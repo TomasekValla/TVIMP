@@ -352,6 +352,8 @@ struct Worker {
     cur_tag: u64,
     device_track: u64,
     totals: std::collections::HashMap<u64, u64>,
+    /// Bit depth of each queued track's file (`None` = lossy), by tag.
+    depths: std::collections::HashMap<u64, Option<u32>>,
     carry: Vec<i32>,
     carry_src: u64,
     tmp: Vec<i32>,
@@ -473,6 +475,7 @@ impl Worker {
             cur_tag: 0,
             device_track: 0,
             totals,
+            depths: std::collections::HashMap::from([(0, info.bits)]),
             carry: Vec::new(),
             carry_src: 0,
             tmp: Vec::new(),
@@ -576,6 +579,9 @@ impl Worker {
                 }
                 if let Some(t) = n.as_ref().and_then(|n| n.decoder.total_frames()) {
                     self.totals.insert(n.as_ref().map_or(0, |n| n.tag), t);
+                }
+                if let Some(n) = &n {
+                    self.depths.insert(n.tag, n.decoder.info().bits);
                 }
                 self.next = n;
             }
@@ -759,13 +765,33 @@ impl Worker {
             self.device_track = track;
             self.shared.total.store(self.totals.get(&track).copied().unwrap_or(u64::MAX), Ordering::Release);
             (self.events)(Event::Advanced(track));
+            self.depth_changed(track);
         }
     }
 
+    /// The device is in another track of the same stream now: whether that one is bit-perfect depends on its own file.
+    fn depth_changed(&mut self, track: u64) {
+        let Some(&bits) = self.depths.get(&track) else { return };
+        self.info.bits = bits;
+        let status = self.status.lock().ok().and_then(|mut s| {
+            let st = s.as_mut()?;
+            let now = fidelity(&self.info, &st.format, st.mode, &st.device);
+            (now != st.fidelity).then(|| {
+                st.fidelity = now;
+                st.clone()
+            })
+        });
+        if let Some(s) = status {
+            (self.events)(Event::Output(s));
+        }
+    }
+
+    /// The device can go on with this track as it is: its rate, its channels, and in exclusive mode all of its bits.
     fn compatible(&self, d: &Decoder) -> bool {
         let i = d.info();
         let ch = if i.channels == 1 { 2 } else { i.channels };
-        i.rate == self.info.rate && ch == self.info.channels
+        let deep_enough = self.settings.mode == ShareMode::Shared || i.bits.is_none_or(|b| b <= self.dither_bits);
+        i.rate == self.info.rate && ch == self.info.channels && deep_enough
     }
 
     fn map_into(out: &mut Vec<i32>, src: &[i32], mono: bool) {
@@ -961,6 +987,11 @@ impl Worker {
         // everything decoded and handed to the device
         if self.shared.eof.load(Ordering::Acquire) && self.pending.is_empty() && self.shared.consumed.load(Ordering::Acquire) >= self.out_written {
             let total = self.dec.position();
+            #[cfg(any(windows, target_os = "linux"))]
+            if let Some(s) = self.stream.take() {
+                s.finish();
+                (self.events)(Event::Released);
+            }
             self.close();
             self.set_playing(false);
             self.ended = true;
@@ -1293,5 +1324,70 @@ mod tests {
         assert_eq!(frames, 10_000);
         assert_eq!(tracks, vec![0]);
         assert!(w.next.is_some(), "left for a new player");
+    }
+
+    /// A 24-bit stereo WAV whose samples use the low bits a 16-bit device would cut off.
+    fn wav24(name: &str, frames: u32) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("tvimp-engine-test-{name}-{}.wav", std::process::id()));
+        let data = frames * 6;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&44100u32.to_le_bytes());
+        b.extend_from_slice(&(44100u32 * 6).to_le_bytes());
+        b.extend_from_slice(&6u16.to_le_bytes());
+        b.extend_from_slice(&24u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        for i in 0..frames * 2 {
+            b.extend_from_slice(&(0x12_3401 + i as i32 % 200).to_le_bytes()[..3]);
+        }
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    /// A 24-bit track after a 16-bit one: joined with all its bits, or left for a new player when the device was opened
+    /// with fewer (it used to lose its low 8 bits there while the indicator said bit-perfect).
+    #[test]
+    fn a_deeper_track_keeps_its_bits() {
+        let a = wav("deep-a", 10_000, 1000, 44100);
+        let b = wav24("deep-b", 10_000);
+        let next = || Some(Box::new(Next { decoder: Decoder::open_path(&b).unwrap(), tag: 1, crossfade_frames: 0, norm_db: 0.0 }));
+        for (device_bits, joined) in [(16, false), (24, true), (32, true)] {
+            let mut w = worker(&a);
+            w.settings.mode = ShareMode::Exclusive;
+            w.dither_bits = device_bits;
+            w.next = next();
+            let (frames, _, _) = drain(&mut w);
+            assert_eq!(frames, if joined { 20_000 } else { 10_000 }, "device {device_bits} bit");
+        }
+        // a 16-bit file opens the device as deep as it goes
+        assert_eq!(crate::output::exclusive_candidates(Some(16))[0], (4, 32));
+        assert!(crate::output::exclusive_candidates(Some(24)).iter().all(|c| c.1 >= 24));
+    }
+
+    /// The indicator follows the file the device plays now, not the one it was opened for.
+    #[test]
+    fn the_indicator_follows_the_track() {
+        let a = wav("ind-a", 1_000, 1000, 44100);
+        let mut w = worker(&a);
+        let (tx, rx) = mpsc::channel();
+        w.events = Box::new(move |e| drop(tx.send(e)));
+        let format = DeviceFormat { rate: 44100, channels: 2, container_bytes: 2, valid_bits: 16, float: false };
+        let device = DeviceInfo { id: "x".into(), name: "x".into(), default: true, bluetooth: false, hw_volume: true };
+        *w.status.lock().unwrap() = Some(OutputStatus { device, format, mode: ShareMode::Exclusive, fidelity: Fidelity::BitPerfect, fallback: None });
+        w.depths = [(1, Some(16)), (2, None), (3, Some(24))].into();
+        let mut seen = Vec::new();
+        for t in 1..=3 {
+            w.depth_changed(t);
+            seen.push(rx.try_recv().ok().map(|e| if let Event::Output(s) = e { s.fidelity } else { panic!("{e:?}") }));
+        }
+        assert_eq!(seen[0], None, "nothing new to say");
+        assert_eq!(seen[1], Some(Fidelity::LossySource));
+        assert!(matches!(&seen[2], Some(Fidelity::NotBitPerfect(r)) if r.contains("24-bit")));
     }
 }

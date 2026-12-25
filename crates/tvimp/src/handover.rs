@@ -184,14 +184,13 @@ fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
             walk(&d, out);
         }
     }
-    let is_playlist = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u"));
     let mut out = Vec::new();
     for p in paths {
         if p.is_dir() {
             walk(p, &mut out);
-        } else if is_playlist(p) {
+        } else if crate::playlists::is_m3u(p) {
             if let Some(pl) = crate::playlists::read(p) {
-                out.extend(pl.paths.iter().map(PathBuf::from).filter(|f| f.is_file() && crate::library::is_audio(f)));
+                out.extend(pl.entries.iter().map(|e| PathBuf::from(&e.path)).filter(|f| f.is_file() && crate::library::is_audio(f)));
             }
         } else if crate::library::is_audio(p) {
             out.push(p.clone());
@@ -211,9 +210,18 @@ pub fn debug(line: &str) {
 }
 
 /// Plays the files (or adds them to the queue); files outside the library join it for this session.
+/// A table of songs (a CSV from Exportify) becomes a playlist instead.
 pub fn open(req: Request) {
-    let files = expand(&req.paths);
+    let (tables, paths): (Vec<PathBuf>, Vec<PathBuf>) = req.paths.into_iter().partition(|p| crate::playlists::is_csv(p));
     let Some(app) = crate::ui::app() else { return };
+    if !tables.is_empty() {
+        show_window();
+        app.borrow_mut().import_playlists(&tables);
+        if paths.is_empty() {
+            return;
+        }
+    }
+    let files = expand(&paths);
     if files.is_empty() {
         app.borrow().toast("Nothing TVIMP can play there");
         return;

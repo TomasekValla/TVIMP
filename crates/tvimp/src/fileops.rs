@@ -42,6 +42,7 @@ pub fn rename_dialog(app: &Rc<RefCell<App>>, _t: usize, path: PathBuf) {
         match std::fs::rename(&path, &target) {
             Ok(()) => {
                 crate::player::path_moved(&path, &target);
+                app.borrow_mut().playlists_path_moved(&path, &target);
                 rescan(&app);
                 app.borrow().toast("Renamed");
             }
@@ -67,6 +68,7 @@ pub fn move_to(app: &Rc<RefCell<App>>, paths: Vec<PathBuf>) {
         match result {
             Ok(()) => {
                 crate::player::path_moved(path, &target);
+                app.borrow_mut().playlists_path_moved(path, &target);
                 moved += 1;
             }
             Err(e) => failed.push(format!("{} ({e})", name.to_string_lossy())),

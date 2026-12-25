@@ -413,6 +413,8 @@ pub struct App {
     pub menu_target: Option<MenuTarget>,
     pub playlists: Vec<crate::playlists::Playlist>,
     playlist_rows: Rc<VecModel<TreeRow>>,
+    /// The library changed: the playlists look for their files again a little later (see `settle_playlists`).
+    playlists_timer: slint::Timer,
     /// Queue view: the order position of the first row.
     queue_base: usize,
     /// The whole play order's length (with repeat on, the queue view wraps round to its start).
@@ -503,6 +505,7 @@ pub fn start(ui: &MainWindow) -> Rc<RefCell<App>> {
         menu_target: None,
         playlists: crate::playlists::load_all(),
         playlist_rows: Rc::new(VecModel::default()),
+        playlists_timer: slint::Timer::default(),
         queue_base: 0,
         queue_len: 0,
         selected: Default::default(),
@@ -626,6 +629,9 @@ impl App {
             let c = std::mem::take(&mut lib.changed);
             (r, c)
         };
+        if rebuilt || !changed.is_empty() {
+            self.settle_playlists_soon(rebuilt);
+        }
         if rebuilt {
             self.warm_fonts();
             self.prepare_wanted = true;
@@ -862,7 +868,7 @@ impl App {
             .map(|(i, p)| TreeRow {
                 folder: i as i32,
                 name: p.name.clone().into(),
-                count: group(p.paths.iter().filter(|x| lib.by_path.contains_key(*x)).count() as u64).into(),
+                count: group(p.tracks(&lib).len() as u64).into(),
                 depth: 0,
                 has_kids: false,
                 open: false,
@@ -1258,16 +1264,131 @@ impl App {
         if scroll_top {
             self.remember();
         }
-        let Some(pl) = self.playlists.get(i).cloned() else { return };
+        if i >= self.playlists.len() {
+            return;
+        }
         self.enter(Mode::Playlist(i));
-        let tracks: Vec<usize> = {
+        let (name, tracks, missing) = {
             let lib = self.scanner.shared.lib.read().unwrap();
-            pl.paths.iter().filter_map(|p| lib.by_path.get(p).copied()).collect()
+            let pl = &self.playlists[i];
+            (pl.name.clone(), pl.tracks(&lib), pl.missing(&lib).count())
         };
         if let Some(ui) = self.ui() {
             ui.set_nav_active(0);
         }
-        self.show_list("Playlist", &pl.name, 3, tracks, scroll_top);
+        self.show_list("Playlist", &name, 3, tracks, scroll_top);
+        if let Some(ui) = self.ui() {
+            ui.set_hero_missing(missing as i32);
+        }
+    }
+
+    /// The playlists look for the files of songs they do not find (new, renamed, moved) after the library changed. Not
+    /// at every change: a library being read changes several times a second.
+    fn settle_playlists_soon(&self, now: bool) {
+        if self.playlists.is_empty() || self.playlists_timer.running() && !now {
+            return;
+        }
+        let wait = if now { Duration::ZERO } else { Duration::from_secs(2) };
+        self.playlists_timer.start(slint::TimerMode::SingleShot, wait, || {
+            if let Some(app) = app() {
+                app.borrow_mut().settle_playlists();
+            }
+        });
+    }
+
+    fn settle_playlists(&mut self) {
+        let shared = self.scanner.shared.clone();
+        let mut finder = None;
+        let mut changed = Vec::new();
+        {
+            let lib = shared.lib.read().unwrap();
+            for (i, p) in self.playlists.iter_mut().enumerate() {
+                if crate::playlists::settle_one(p, &lib, &mut finder) {
+                    let _ = crate::playlists::save(p);
+                    changed.push(i);
+                }
+            }
+        }
+        self.rebuild_playlists();
+        if let Mode::Playlist(i) = self.mode {
+            if changed.contains(&i) {
+                self.show_playlist(i, false);
+            }
+        }
+    }
+
+    /// Playlist files (M3U, or the CSV table Exportify makes from a Spotify playlist) become playlists; the last one is
+    /// shown, a message says what came of them.
+    pub fn import_playlists(&mut self, files: &[PathBuf]) {
+        let shared = self.scanner.shared.clone();
+        let (mut done, mut last, mut error) = (0, None, String::new());
+        for f in files {
+            let lib = shared.lib.read().unwrap();
+            match crate::playlists::import(f, &mut self.playlists, &lib) {
+                Ok(r) => {
+                    done += 1;
+                    last = Some(r);
+                }
+                Err(e) => error = e.to_string(),
+            }
+        }
+        let Some(last) = last else {
+            self.toast(&if files.len() == 1 { format!("Not imported: {error}") } else { "Those files are not playlists TVIMP can read".to_string() });
+            return;
+        };
+        self.show_playlist(last.at, true);
+        let msg = if files.len() == 1 {
+            let lib = shared.lib.read().unwrap();
+            let p = &self.playlists[last.at];
+            let (have, missing) = (p.tracks(&lib).len(), p.missing(&lib).count());
+            let what = if last.updated { "updated" } else { "imported" };
+            if missing > 0 {
+                format!("Playlist {what}: {} of {} songs are in your library", group(have as u64), group((have + missing) as u64))
+            } else {
+                format!("Playlist {what}: {}", tracks_n(have))
+            }
+        } else if done == files.len() {
+            format!("{done} playlists imported")
+        } else {
+            format!("{done} of {} playlists imported", files.len())
+        };
+        self.toast(&msg);
+    }
+
+    /// The songs of the playlist that the library does not have, to read or to copy.
+    fn show_missing(&self, i: usize) {
+        const SHOWN: usize = 12;
+        let (all, mut text) = {
+            let lib = self.scanner.shared.lib.read().unwrap();
+            let Some(p) = self.playlists.get(i) else { return };
+            let all: Vec<String> = p.missing(&lib).map(crate::playlists::Entry::label).collect();
+            (all, p.missing(&lib).take(SHOWN).map(crate::playlists::Entry::short_label).collect::<Vec<_>>().join("\n"))
+        };
+        if all.len() > SHOWN {
+            text.push_str(&format!("\nand {} more", group((all.len() - SHOWN) as u64)));
+        }
+        text.push_str(if all.len() == 1 { "\n\nIt joins the playlist by itself once it is in your library." } else { "\n\nThey join the playlist by themselves once they are in your library." });
+        crate::dialogs::confirm("Not in your library", &text, "Copy list", false, move || {
+            crate::fileops::copy_text(&all.join("\n"));
+            if let Some(app) = app() {
+                app.borrow().toast("List copied");
+            }
+        });
+    }
+
+    /// A file renamed or moved in TVIMP: the playlists follow at once.
+    pub fn playlists_path_moved(&mut self, from: &Path, to: &Path) {
+        let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+        for p in &mut self.playlists {
+            let mut hit = false;
+            for e in p.entries.iter_mut().filter(|e| e.path == from) {
+                e.path = to.clone().into_owned();
+                hit = true;
+            }
+            if hit {
+                let _ = crate::playlists::save(p);
+            }
+        }
     }
 
     /// Right-click > Add to playlist: the playlists, and "New playlist".
@@ -1289,13 +1410,15 @@ impl App {
         ui.set_menu_open(true);
     }
 
+    fn playlist_entries(&self, tracks: &[usize]) -> Vec<crate::playlists::Entry> {
+        let lib = self.scanner.shared.lib.read().unwrap();
+        tracks.iter().filter_map(|t| lib.tracks.get(*t)).map(crate::playlists::Entry::of).collect()
+    }
+
     pub fn add_to_playlist(&mut self, i: usize, tracks: &[usize]) {
-        let paths: Vec<String> = {
-            let lib = self.scanner.shared.lib.read().unwrap();
-            tracks.iter().filter_map(|t| lib.tracks.get(*t).map(|x| x.path.clone())).collect()
-        };
+        let entries = self.playlist_entries(tracks);
         let Some(pl) = self.playlists.get_mut(i) else { return };
-        pl.paths.extend(paths);
+        pl.entries.extend(entries);
         let _ = crate::playlists::save(pl);
         let name = pl.name.clone();
         self.rebuild_playlists();
@@ -1735,10 +1858,20 @@ impl App {
     /// Shows a mode: its page's own list comes on screen first.
     fn enter(&mut self, mode: Mode) {
         self.switch_pane(pane_for(&mode));
-        self.mode = mode;
+        let left = matches!(std::mem::replace(&mut self.mode, mode), Mode::Playlist(_));
+        if left {
+            // the sidebar no longer marks it. Only the mark: callers may hold the library, which a rebuild reads too
+            for r in 0..self.playlist_rows.row_count() {
+                if let Some(mut row) = self.playlist_rows.row_data(r).filter(|r| r.selected) {
+                    row.selected = false;
+                    self.playlist_rows.set_row_data(r, row);
+                }
+            }
+        }
         if let Some(ui) = self.ui() {
             ui.set_artist_tab(-1);
             ui.set_wrapped_period(-1);
+            ui.set_hero_missing(0);
         }
     }
 
@@ -3559,29 +3692,14 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
         let weak_import = a.clone();
         ui.on_import_playlist(move || {
             let Some(app) = weak_import.upgrade() else { return };
-            let Some(files) = rfd::FileDialog::new().set_title("Import playlists").add_filter("Playlists (M3U, M3U8)", &["m3u8", "m3u"]).pick_files() else {
+            let Some(files) = rfd::FileDialog::new()
+                .set_title("Import playlists")
+                .add_filter("Playlists (Spotify CSV from Exportify, M3U)", &["csv", "m3u8", "m3u"])
+                .pick_files()
+            else {
                 return;
             };
-            let mut done = 0;
-            let mut last = None;
-            for f in &files {
-                if let Ok(pl) = crate::playlists::import(f) {
-                    last = Some(pl.name.clone());
-                    app.borrow_mut().playlists.push(pl);
-                    done += 1;
-                }
-            }
-            app.borrow().rebuild_playlists();
-            let i = last.and_then(|n| app.borrow().playlists.iter().position(|p| p.name == n));
-            if let Some(i) = i {
-                app.borrow_mut().show_playlist(i, true);
-            }
-            app.borrow().toast(&match (done, files.len()) {
-                (0, _) => "Those files are not playlists TVIMP can read".to_string(),
-                (1, 1) => "Playlist imported".to_string(),
-                (d, n) if d == n => format!("{d} playlists imported"),
-                (d, n) => format!("{d} of {n} playlists imported"),
-            });
+            app.borrow_mut().import_playlists(&files);
         });
         ui.on_new_playlist(move || {
             let weak = a.clone();
@@ -3623,7 +3741,14 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
                     let weak = Rc::downgrade(&app);
                     crate::dialogs::prompt("Save the queue as a playlist", "Name", &suggested, "Save", false, move |name| {
                         let Some(app) = weak.upgrade() else { return };
-                        match crate::playlists::create_with(name.trim(), paths) {
+                        let entries = {
+                            let a = app.borrow();
+                            let lib = a.scanner.shared.lib.read().unwrap();
+                            let tracks: Vec<usize> = paths.iter().filter_map(|p| lib.by_path.get(p).copied()).collect();
+                            drop(lib);
+                            a.playlist_entries(&tracks)
+                        };
+                        match crate::playlists::create_with(name.trim(), entries) {
                             Ok(pl) => {
                                 let msg = format!("Saved as \u{201c}{}\u{201d}", pl.name);
                                 app.borrow_mut().playlists.push(pl);
@@ -3649,6 +3774,7 @@ fn wire(ui: &MainWindow, app: &Rc<RefCell<App>>) {
                         Err(e) => app.borrow().toast(&format!("Could not export it: {e}")),
                     }
                 }
+                ("missing", Mode::Playlist(i)) => app.borrow().show_missing(i),
                 ("reshuffle", _) => {
                     if let Some(pb) = crate::player::get() {
                         pb.borrow_mut().reshuffle_upcoming();

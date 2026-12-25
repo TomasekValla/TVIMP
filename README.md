@@ -44,6 +44,8 @@ without it, it still plays, with less detail.
 - Scripts and AI agents can control the sound through a JSON file or `TVIMP --sound` ([how](docs/SOUND-JSON.md)).
 - Experiments, off by default: levelling inside a track and a compressor.
 - Liked songs, playlists (plain M3U8), start radio from any track, smart shuffle.
+- Your Spotify playlists with your own files: export one as CSV with [Exportify](https://exportify.net) and import it (or drop
+  it on the window). Songs you do not have yet join the playlist once they are in your library.
 - At home on the desktop: media keys and the system's media controls (Windows overlay, MPRIS), tray icon, mini
   player, a menu in Explorer and Dolphin, "Open with", drag and drop, Discord status and Last.fm scrobbling (both optional).
 - Light mode for slower computers and longer battery life (Settings > System), with a measurement that says what is slow.

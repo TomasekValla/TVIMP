@@ -101,13 +101,13 @@ pub fn fidelity(src: &SourceFormat, dev: &DeviceFormat, mode: ShareMode, device:
 }
 
 /// Exclusive-mode formats to try for a source, best first: (container bytes, valid bits).
-/// A 16-bit file in a 24 / 32-bit container is still bit-perfect (the extra low bits are zero).
+/// The deepest one first, whatever the file has: a 16-bit file in a 24 / 32-bit container is still bit-perfect (the
+/// extra low bits are zero), and a deeper track can follow it without a gap and without losing its low bits.
 pub fn exclusive_candidates(bits: Option<u32>) -> &'static [(u16, u16)] {
     match bits {
-        Some(b) if b <= 16 => &[(2, 16), (4, 24), (3, 24), (4, 32)],
-        Some(b) if b <= 24 => &[(3, 24), (4, 24), (4, 32)],
-        Some(_) => &[(4, 32)],
-        None => &[(4, 32), (4, 24), (3, 24), (2, 16)],
+        Some(b) if b > 24 => &[(4, 32)],
+        Some(b) if b > 16 => &[(4, 32), (4, 24), (3, 24)],
+        _ => &[(4, 32), (4, 24), (3, 24), (2, 16)],
     }
 }
 
