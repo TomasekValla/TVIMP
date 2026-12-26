@@ -1415,6 +1415,37 @@ pub fn run_live(out: &Path) {
     if let Some(dir) = folder.clone() {
         steps.push(Step::Do(Box::new(move |_, a| a.borrow_mut().show_folder(&dir, true))));
     }
+    // what the output says about every file of the folder, played for real but muted (TVIMP_SNAP_OUTPUT=1), and its settings
+    let output = std::env::var_os("TVIMP_SNAP_OUTPUT").is_some();
+    if output {
+        steps.push(Step::Do(Box::new(|_, _| {
+            if let Some(pb) = crate::player::get() {
+                pb.borrow_mut().toggle_mute();
+            }
+        })));
+        let files = folder.as_ref().and_then(|d| std::fs::read_dir(d).ok()).map_or(0, |d| d.count());
+        for i in 0..files {
+            steps.push(Step::Do(Box::new(move |_, a| {
+                let tracks = a.borrow().view_tracks.clone();
+                if let (Some(pb), true) = (crate::player::get(), i < tracks.len()) {
+                    pb.borrow_mut().play_list(tracks, i, Some(false));
+                }
+            })));
+            steps.push(Step::Do(Box::new(|ui, _| {
+                println!("output: {} | {} | {} | {} | level {}", ui.get_np().title, ui.get_chip_text(), ui.get_output_text(), ui.get_output_detail(), ui.get_fidelity());
+            })));
+            steps.push(Step::Shot(format!("output-{i}")));
+        }
+        steps.push(Step::Do(Box::new(|ui, _| {
+            ui.invoke_out_settle(1.0, true);
+            ui.set_settings_page(0);
+            ui.set_settings_open(true);
+            ui.set_set_scroll_target(420.0);
+            ui.set_set_scroll(420.0);
+        })));
+        steps.push(Step::Shot("output-settings".into()));
+    }
+    let output_steps = output.then_some(steps.len());
     steps.push(Step::Do(Box::new(|_, a| {
         let tracks = a.borrow().view_tracks.clone();
         if let Some(pb) = crate::player::get() {
@@ -1679,6 +1710,9 @@ pub fn run_live(out: &Path) {
         a.borrow_mut().show_queue(true);
     })));
     steps.push(Step::Shot("live-08-queue-repeat".into()));
+    if let Some(n) = output_steps {
+        steps.truncate(n);
+    }
     let steps: Vec<Step> = steps
         .into_iter()
         .flat_map(|s| match s {

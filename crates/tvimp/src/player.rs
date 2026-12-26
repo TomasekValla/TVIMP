@@ -326,7 +326,9 @@ impl Playback {
         self.end_xf();
         self.generation += 1;
         let gen = self.generation;
-        self.engine = None; // drops (closes) the old one
+        // the old one closes here, except in Bit-perfect: there the next song takes over the open device when it can
+        // play on it as it is. A DAC that locks on again for every song may fade in and swallow its start.
+        let kept = self.engine.take().filter(|_| autoplay && crate::output::bit_perfect());
         self.status = None;
         self.current = Some(t);
         self.current_path = Some(tr.path.clone());
@@ -349,7 +351,17 @@ impl Playback {
                 let sink: tvimp_audio::engine::EventSink = Box::new(move |e| {
                     let _ = slint::invoke_from_event_loop(move || on_event(gen, e));
                 });
-                let p = Player::new(dec, settings, sink);
+                let p = match kept {
+                    Some(p) if p.can_switch(&dec) => {
+                        self.queue_tag += 1;
+                        p.switch_to(tvimp_audio::engine::Next { decoder: dec, tag: self.queue_tag, crossfade_frames: 0, norm_db: 0.0 }, sink);
+                        p
+                    }
+                    old => {
+                        drop(old);
+                        Player::new(dec, settings, sink)
+                    }
+                };
                 p.set_loop(self.ui().is_some_and(|u| u.get_repeat() == 2));
                 self.engine = Some(p);
                 self.apply_dsp();
@@ -562,6 +574,7 @@ impl Playback {
         // the bar shows the crossfade from its first moment (and keeps ticking through it)
         self.start_tick();
         self.update_time();
+        self.update_output();
     }
 
     /// While a crossfade runs (`p` = the new track's time, `d` its length): both tracks in a row on the bar, the old
@@ -1289,7 +1302,21 @@ impl Playback {
             return;
         };
         let f = &o.format;
-        ui.set_output_detail(format!("{} bit / {}", if f.float { 32 } else { f.valid_bits }, crate::library::fmt_rate(f.rate)).into());
+        // the file first; what the device or the system's mixer runs at comes after it
+        let now = self.current.and_then(track);
+        let lossy = now.as_ref().is_some_and(|t| !t.lossless && !t.codec.is_empty());
+        let file = match (&now, o.source.float_bits(), o.source.bits) {
+            (Some(t), _, _) if lossy => t.codec.clone(),
+            (_, Some(b), _) => format!("{b}-bit float"),
+            (_, _, Some(b)) => format!("{b} bit"),
+            _ => o.source.codec.clone(),
+        };
+        let rate = now.as_ref().and_then(|t| t.rate).unwrap_or(o.source.rate);
+        let then = match o.mode {
+            ShareMode::Exclusive => format!("device {} bit", f.valid_bits),
+            ShareMode::Shared => format!("mixed at {}", crate::library::fmt_rate(f.rate)),
+        };
+        ui.set_output_detail(format!("{file} / {} \u{00b7} {then}", crate::library::fmt_rate(rate)).into());
         if !bp {
             // Normal mode is meant to go through the system mixer: say so plainly, no warning colour; effects that
             // change the sound are named (a Pitch knob turned by accident made everything sound grainy, unseen)
@@ -1313,6 +1340,9 @@ impl Playback {
         let (level, text, chip) = match (&o.fidelity, dsp) {
             (Fidelity::NotBitPerfect(r), _) => (3, format!("Not bit-perfect \u{00b7} {r}"), "Not bit-perfect"),
             (_, true) => (3, "Not bit-perfect \u{00b7} software volume (the device has none)".to_string(), "Not bit-perfect"),
+            // decoded by ffmpeg into whole numbers (Opus, WMA): the file is lossy all the same
+            (Fidelity::LossySource, _) | (Fidelity::BitPerfect, _) if lossy => (2, "Lossy file \u{00b7} decoded samples sent unchanged".to_string(), "Lossy source"),
+            (Fidelity::FloatSource(b), _) => (1, format!("Lossless \u{00b7} {b}-bit float \u{00b7} {}", o.device.name), "Lossless"),
             (Fidelity::BitPerfect, _) => (1, format!("Bit-perfect \u{00b7} {}", o.device.name), "Bit-perfect"),
             (Fidelity::LossySource, _) => (2, "Lossy file \u{00b7} decoded samples sent unchanged".to_string(), "Lossy source"),
         };
@@ -1396,8 +1426,8 @@ fn norm_db_for(lufs: Option<f64>, target: f64) -> f64 {
 }
 
 pub fn output_settings() -> OutputSettings {
-    let (device, release) = cfg(|c| (c.device.clone(), c.release_on_pause)).unwrap_or((None, true));
-    OutputSettings { device, mode: crate::output::mode(), pause: if release { PauseBehavior::Release } else { PauseBehavior::Keep } }
+    let (device, release, settle_ms) = cfg(|c| (c.device.clone(), c.release_on_pause, c.settle_ms.min(3000))).unwrap_or((None, true, 0));
+    OutputSettings { device, mode: crate::output::mode(), pause: if release { PauseBehavior::Release } else { PauseBehavior::Keep }, settle_ms }
 }
 
 /// The built-in decoder, or for formats it does not read (Opus, WMA, APE, ...) ffmpeg's lossless FLAC of them.
@@ -1513,7 +1543,7 @@ impl Playback {
                 ui.set_chip_text("Normal".into());
                 ui.set_output_text("Normal \u{00b7} shared mode, software volume".into());
             }
-            ui.set_output_detail("16 bit / 48 kHz".into());
+            ui.set_output_detail("MP3 / 48 kHz \u{00b7} mixed at 48 kHz".into());
         }
         self.refresh_queue();
     }
@@ -1616,6 +1646,7 @@ pub fn sync_output_props() {
         ui.set_release_on_pause(r);
         ui.set_still_cover(s);
     }
+    ui.set_settle_secs(cfg(|c| c.settle_ms).unwrap_or(0) as f32 / 1000.0);
     ui.set_norm_album(cfg(|c| c.norm_album).unwrap_or(false));
     ui.set_norm_target(cfg(|c| c.target_lufs).unwrap_or(-14.0) as f32);
     ui.set_disc_pulse(cfg(|c| c.disc_pulse).unwrap_or(true));
@@ -1878,6 +1909,14 @@ fn wire(ui: &MainWindow) {
             pb.borrow_mut().reopen_output();
         }
         sync_output_props();
+    });
+    ui.on_out_settle(|secs, done| {
+        cfg_mut(|c| c.settle_ms = (secs * 1000.0).round().clamp(0.0, 3000.0) as u32);
+        sync_output_props();
+        // heard at once: the device opens again where the music is
+        if let (true, Some(pb)) = (done && crate::output::bit_perfect(), get()) {
+            pb.borrow_mut().reopen_output();
+        }
     });
     ui.on_queue_click(|pos| {
         if let Some(pb) = get() {

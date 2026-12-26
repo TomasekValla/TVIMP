@@ -29,6 +29,8 @@ pub struct Config {
     pub bit_perfect: bool,
     pub exclusive: bool,
     pub release_on_pause: bool,
+    /// Bit-perfect: silence before the music after the device opened, ms (0 = none), for DACs that fade in.
+    pub settle_ms: u32,
     pub device: Option<String>,
     pub bg_visualizer: bool,
     /// Light mode: nothing moves by itself (for slow computers and long battery life).
@@ -54,6 +56,7 @@ pub struct Config {
     pub tone: crate::tone::Tone,
     /// What TVIMP last wrote to sound.json (a hash): anything else there is an edit from outside.
     pub sound_file_seen: u64,
+    /// The window's place and size when it is not maximized (`window.rs`).
     pub window: Option<(i32, i32, u32, u32)>,
     pub maximized: bool,
     /// Where playback was when the app closed (the queue by path, the play order, the place in it, the time).
@@ -178,6 +181,7 @@ impl Default for Config {
             bit_perfect: false,
             exclusive: true,
             release_on_pause: true,
+            settle_ms: 0,
             device: None,
             bg_visualizer: false,
             light: false,

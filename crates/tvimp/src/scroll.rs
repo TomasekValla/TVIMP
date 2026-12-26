@@ -549,6 +549,9 @@ pub fn install(ui: &MainWindow) {
                 crate::handover::dropped(p.clone());
                 return EventResult::PreventDefault;
             }
+            if matches!(ev, winit::event::WindowEvent::Moved(_) | winit::event::WindowEvent::Resized(_)) {
+                crate::window::changed();
+            }
             EventResult::Propagate
         });
     }

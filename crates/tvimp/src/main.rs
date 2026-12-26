@@ -44,6 +44,7 @@ mod tone_ui;
 mod ui;
 mod update;
 mod visual;
+mod window;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -132,13 +133,12 @@ fn main() {
     }
     cjk_fallback();
     // development: TVIMP_WINDOW_POS="x,y" (physical px) opens the window there without taking the focus, so a test
-    // window can go to another monitor and then fills it
-    if let Some((x, y)) = std::env::var("TVIMP_WINDOW_POS").ok().and_then(|v| {
-        let (a, b) = v.split_once(',')?;
-        Some((a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?))
-    }) {
-        let selector = slint::BackendSelector::new().with_winit_window_attributes_hook(move |a| {
-            a.with_active(false).with_position(slint::winit_030::winit::dpi::PhysicalPosition::new(x, y))
+    // window can go to another monitor and then fills it ("last": where it was, also without the focus)
+    if let Ok(v) = std::env::var("TVIMP_WINDOW_POS") {
+        let at = v.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?)));
+        let selector = slint::BackendSelector::new().with_winit_window_attributes_hook(move |a| match at {
+            Some((x, y)) => a.with_active(false).with_position(slint::winit_030::winit::dpi::PhysicalPosition::new(x, y)),
+            None => a.with_active(false),
         });
         let _ = selector.select();
     }
@@ -167,13 +167,11 @@ fn main() {
         }
         ui.window().on_close_requested(handover::close_requested);
     }
+    window::restore(&ui, &app.borrow().cfg);
     ui.show().expect("show the main window");
     // development: TVIMP_PERF=1 measures how smoothly it runs, prints the numbers and ends
     if std::env::var_os("TVIMP_PERF").is_some() {
         slint::Timer::single_shot(std::time::Duration::from_secs(3), || perf::start(true));
-    }
-    if std::env::var_os("TVIMP_NO_MAXIMIZE").is_none() {
-        ui.window().set_maximized(true);
     }
     {
         // the real window exists once the event loop runs: on top and the media controls wait for it
@@ -186,6 +184,8 @@ fn main() {
             tries.set(tries.get() + 1);
             let Some(ui) = weak.upgrade() else { return t2.stop() };
             if let Some(h) = media::window_handle(&ui) {
+                window::bring_on_screen(&ui);
+                window::reveal();
                 if on_top {
                     handover::set_on_top(&ui, true);
                 }
@@ -196,6 +196,7 @@ fn main() {
                 }
                 t2.stop();
             } else if tries.get() > 200 {
+                window::reveal();
                 t2.stop();
             }
         });
@@ -211,6 +212,7 @@ fn main() {
     // the window's close button ends the loop (or hides the window into the tray)
     slint::run_event_loop_until_quit().expect("run the UI");
     desktop::shutdown();
+    window::remember();
     let _ = ui.hide();
     player::shutdown();
     stats::save();

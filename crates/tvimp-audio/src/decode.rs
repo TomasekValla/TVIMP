@@ -27,6 +27,17 @@ pub struct SourceFormat {
     pub codec: String,
 }
 
+impl SourceFormat {
+    /// Bits of a float WAV / AIFF: lossless, but its samples have to be turned into the device's whole numbers.
+    pub fn float_bits(&self) -> Option<u32> {
+        match self.codec.strip_prefix("PCM_F")?.get(..2)? {
+            "32" => Some(32),
+            "64" => Some(64),
+            _ => None,
+        }
+    }
+}
+
 pub struct Decoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,

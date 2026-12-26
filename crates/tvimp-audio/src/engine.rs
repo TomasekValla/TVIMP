@@ -38,11 +38,14 @@ pub struct OutputSettings {
     pub device: Option<String>,
     pub mode: ShareMode,
     pub pause: PauseBehavior,
+    /// Silence played after the device opened in exclusive mode, before the music (ms): some DACs fade in for a moment
+    /// after they lock onto a new stream, one channel after the other, and swallow the start.
+    pub settle_ms: u32,
 }
 
 impl Default for OutputSettings {
     fn default() -> Self {
-        Self { device: None, mode: ShareMode::Exclusive, pause: PauseBehavior::Release }
+        Self { device: None, mode: ShareMode::Exclusive, pause: PauseBehavior::Release, settle_ms: 0 }
     }
 }
 
@@ -53,6 +56,8 @@ pub struct OutputStatus {
     pub format: DeviceFormat,
     pub mode: ShareMode,
     pub fidelity: Fidelity,
+    /// The file that plays now.
+    pub source: SourceFormat,
     /// Exclusive was asked for but failed; the reason (the stream then runs shared).
     pub fallback: Option<String>,
 }
@@ -102,6 +107,7 @@ pub struct Next {
 
 enum Cmd {
     Queue(Option<Box<Next>>),
+    Switch(Box<Next>, EventSink),
     Play,
     Pause,
     Seek(u64),
@@ -139,6 +145,8 @@ struct Shared {
     paused_output: AtomicBool,
     /// Applied on the device thread so it acts at once.
     muted: AtomicBool,
+    /// Switches to another track that the decoder thread has not done yet (`Player::switch_to`).
+    switching: AtomicU64,
     /// The DSP chain is changing the samples (not bypassed).
     dsp_active: AtomicBool,
     /// What the dynamics stages did since the UI last asked.
@@ -221,6 +229,7 @@ impl Player {
             acked: AtomicU64::new(0),
             paused_output: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            switching: AtomicU64::new(0),
             dsp_active: AtomicBool::new(false),
             meters: Mutex::new(Meters::default()),
             total: AtomicU64::new(total.unwrap_or(u64::MAX)),
@@ -253,8 +262,32 @@ impl Player {
     /// Current position in source frames (what the device has been given, mapped back through the
     /// tempo; WASAPI exclusive adds only its few-millisecond buffer on top).
     pub fn position(&self) -> u64 {
+        if self.shared.switching.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
         let p = self.shared.position();
         self.duration_frames().map_or(p, |t| p.min(t))
+    }
+
+    /// Another track can start on the device as it is open now: exclusive mode, the same rate and channels, deep enough.
+    pub fn can_switch(&self, d: &Decoder) -> bool {
+        let ch = |c: u16| if c == 1 { 2 } else { c };
+        let i = d.info();
+        let open = self.is_playing() || self.shared.paused_output.load(Ordering::Acquire);
+        open && d.total_frames().is_some()
+            && i.rate == self.info.rate
+            && ch(i.channels) == ch(self.info.channels)
+            && self.output().is_some_and(|s| s.mode == ShareMode::Exclusive && i.bits.is_none_or(|b| b <= s.format.valid_bits as u32))
+    }
+
+    /// Plays another track at once without closing the device (see `can_switch`): a DAC does not have to lock on again,
+    /// and nothing of the start is lost. From here on the events go to `events`.
+    pub fn switch_to(&self, next: Next, events: EventSink) {
+        self.shared.switching.fetch_add(1, Ordering::AcqRel);
+        self.shared.total.store(next.decoder.total_frames().unwrap_or(u64::MAX), Ordering::Release);
+        if self.tx.send(Cmd::Switch(Box::new(next), events)).is_err() {
+            self.shared.switching.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// The track to follow (replaces an earlier one; `None` clears it). It plays gaplessly when its sample rate and
@@ -371,7 +404,7 @@ struct Worker {
     device_track: u64,
     totals: std::collections::HashMap<u64, u64>,
     /// Bit depth of each queued track's file (`None` = lossy), by tag.
-    depths: std::collections::HashMap<u64, Option<u32>>,
+    formats: std::collections::HashMap<u64, SourceFormat>,
     carry: Vec<i32>,
     carry_src: u64,
     tmp: Vec<i32>,
@@ -412,7 +445,8 @@ fn fill_target(info: &SourceFormat) -> usize {
 }
 
 /// What the device thread runs: flush on a seek, silence while paused (keep mode), mute.
-fn make_fill(sh: Arc<Shared>, mut cons: crate::ring::Consumer, ch: usize) -> crate::output::Fill {
+/// `lead`: samples of silence before the music (`OutputSettings::settle_ms`).
+fn make_fill(sh: Arc<Shared>, mut cons: crate::ring::Consumer, ch: usize, mut lead: usize) -> crate::output::Fill {
     let mut seen = sh.epoch.load(Ordering::Acquire);
     Box::new(move |out: &mut [i32]| {
         let e = sh.epoch.load(Ordering::Acquire);
@@ -425,6 +459,11 @@ fn make_fill(sh: Arc<Shared>, mut cons: crate::ring::Consumer, ch: usize) -> cra
         }
         if sh.paused_output.load(Ordering::Acquire) {
             return 0;
+        }
+        if lead > 0 {
+            lead = lead.saturating_sub(out.len());
+            out.fill(0);
+            return out.len();
         }
         let n = cons.pop(out);
         sh.consumed.fetch_add((n / ch) as u64, Ordering::AcqRel);
@@ -494,7 +533,7 @@ impl Worker {
             cur_tag: 0,
             device_track: 0,
             totals,
-            depths: std::collections::HashMap::from([(0, info.bits)]),
+            formats: std::collections::HashMap::from([(0, info.clone())]),
             carry: Vec::new(),
             carry_src: 0,
             tmp: Vec::new(),
@@ -594,10 +633,11 @@ impl Worker {
                     self.totals.insert(n.as_ref().map_or(0, |n| n.tag), t);
                 }
                 if let Some(n) = &n {
-                    self.depths.insert(n.tag, n.decoder.info().bits);
+                    self.formats.insert(n.tag, n.decoder.info().clone());
                 }
                 self.next = n;
             }
+            Cmd::Switch(n, events) => self.switch(*n, events),
             Cmd::Play => self.play(),
             Cmd::Pause => self.pause(),
             Cmd::Seek(frame) => self.seek(frame),
@@ -842,25 +882,48 @@ impl Worker {
             self.device_track = track;
             self.shared.total.store(self.totals.get(&track).copied().unwrap_or(u64::MAX), Ordering::Release);
             (self.events)(Event::Advanced(track));
-            self.depth_changed(track);
+            self.source_changed(track);
         }
     }
 
     /// The device is in another track of the same stream now: whether that one is bit-perfect depends on its own file.
-    fn depth_changed(&mut self, track: u64) {
-        let Some(&bits) = self.depths.get(&track) else { return };
-        self.info.bits = bits;
+    fn source_changed(&mut self, track: u64) {
+        let Some(f) = self.formats.get(&track) else { return };
+        (self.info.bits, self.info.codec) = (f.bits, f.codec.clone());
         let status = self.status.lock().ok().and_then(|mut s| {
             let st = s.as_mut()?;
             let now = fidelity(&self.info, &st.format, st.mode, &st.device);
-            (now != st.fidelity).then(|| {
-                st.fidelity = now;
+            (now != st.fidelity || self.info != st.source).then(|| {
+                (st.fidelity, st.source) = (now, self.info.clone());
                 st.clone()
             })
         });
         if let Some(s) = status {
             (self.events)(Event::Output(s));
         }
+    }
+
+    /// Another track from its start, on the device as it is open (`Player::switch_to`). Whatever was queued, fading or
+    /// decoded ahead goes.
+    fn switch(&mut self, n: Next, events: EventSink) {
+        self.events = events;
+        (self.next, self.xf, self.past, self.norm_switch) = (None, None, None, None);
+        self.mono = n.decoder.info().channels == 1;
+        self.totals.insert(n.tag, n.decoder.total_frames().unwrap_or(u64::MAX));
+        self.formats.insert(n.tag, n.decoder.info().clone());
+        self.dec = n.decoder;
+        (self.cur_tag, self.device_track) = (n.tag, n.tag);
+        self.set_norm(n.norm_db);
+        *self.shared.markers.lock().unwrap() = VecDeque::from([Marker { out: 0, src: 0, tempo: 1.0, track: n.tag }]);
+        self.seek(0);
+        self.shared.total.store(self.totals.get(&n.tag).copied().unwrap_or(u64::MAX), Ordering::Release);
+        self.shared.switching.fetch_sub(1, Ordering::AcqRel);
+        self.source_changed(n.tag);
+        // the new listener has heard nothing yet
+        if let Some(s) = self.status.lock().ok().and_then(|s| s.clone()).filter(|_| self.stream_open()) {
+            (self.events)(Event::Output(s));
+        }
+        (self.events)(Event::Playing(self.playing));
     }
 
     /// The device can go on with this track as it is: its rate, its channels, and in exclusive mode all of its bits.
@@ -1091,10 +1154,11 @@ impl Worker {
         let ch = info.channels as usize;
         let id = self.settings.device.clone();
         let (mut prod, cons) = ring(ring_samples(&info));
+        let lead = if self.settings.mode == ShareMode::Exclusive { ring_samples(&info) / 1000 * self.settings.settle_ms as usize } else { 0 };
         // what was decoded ahead goes in first
         let n = prod.push(&self.pending);
         self.pending.drain(..n);
-        let result = match Stream::open(id.as_deref(), &info, self.settings.mode, make_fill(self.shared.clone(), cons, ch)) {
+        let result = match Stream::open(id.as_deref(), &info, self.settings.mode, make_fill(self.shared.clone(), cons, ch, lead)) {
             Ok(s) => Ok((s, None)),
             Err(e) if self.settings.mode == ShareMode::Exclusive => {
                 // e.g. the device cannot run at the file's rate: let the system mixer resample instead of silence
@@ -1106,7 +1170,7 @@ impl Worker {
                 let n = p2.push(&self.pending);
                 self.pending.drain(..n);
                 prod = p2;
-                Stream::open(id.as_deref(), &info, ShareMode::Shared, make_fill(self.shared.clone(), c2, ch)).map(|s| (s, Some(reason)))
+                Stream::open(id.as_deref(), &info, ShareMode::Shared, make_fill(self.shared.clone(), c2, ch, 0)).map(|s| (s, Some(reason)))
             }
             Err(e) => Err(e),
         };
@@ -1118,6 +1182,7 @@ impl Worker {
                     device: stream.device.clone(),
                     format: stream.format,
                     mode: stream.mode,
+                    source: info.clone(),
                     fallback,
                 };
                 if let Ok(mut s) = self.status.lock() {
@@ -1194,6 +1259,7 @@ mod tests {
             acked: AtomicU64::new(0),
             paused_output: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            switching: AtomicU64::new(0),
             dsp_active: AtomicBool::new(false),
             meters: Mutex::new(Meters::default()),
             total: AtomicU64::new(u64::MAX),
@@ -1461,16 +1527,59 @@ mod tests {
         w.events = Box::new(move |e| drop(tx.send(e)));
         let format = DeviceFormat { rate: 44100, channels: 2, container_bytes: 2, valid_bits: 16, float: false };
         let device = DeviceInfo { id: "x".into(), name: "x".into(), default: true, bluetooth: false, hw_volume: true };
-        *w.status.lock().unwrap() = Some(OutputStatus { device, format, mode: ShareMode::Exclusive, fidelity: Fidelity::BitPerfect, fallback: None });
-        w.depths = [(1, Some(16)), (2, None), (3, Some(24))].into();
+        *w.status.lock().unwrap() = Some(OutputStatus { device, format, mode: ShareMode::Exclusive, fidelity: Fidelity::BitPerfect, source: w.info.clone(), fallback: None });
+        let file = |bits, codec: &str| SourceFormat { bits, codec: codec.into(), ..w.info.clone() };
+        w.formats = [(1, w.info.clone()), (2, file(None, "MP3")), (3, file(Some(24), "FLAC")), (4, file(None, "PCM_F32LE"))].into();
         let mut seen = Vec::new();
-        for t in 1..=3 {
-            w.depth_changed(t);
+        for t in 1..=4 {
+            w.source_changed(t);
             seen.push(rx.try_recv().ok().map(|e| if let Event::Output(s) = e { s.fidelity } else { panic!("{e:?}") }));
         }
         assert_eq!(seen[0], None, "nothing new to say");
         assert_eq!(seen[1], Some(Fidelity::LossySource));
         assert!(matches!(&seen[2], Some(Fidelity::NotBitPerfect(r)) if r.contains("24-bit")));
+        assert_eq!(seen[3], Some(Fidelity::FloatSource(32)), "a float WAV is not lossy");
+    }
+
+    /// The silence a DAC gets to wake up: only before the music, which then starts with its very first sample and at 0.
+    #[test]
+    fn the_music_starts_after_the_silence() {
+        let w = worker(&wav("lead", 1_000, 1000, 44100));
+        let (mut prod, cons) = ring(4096);
+        let music: Vec<i32> = (1..=600).collect();
+        prod.push(&music);
+        let mut fill = make_fill(w.shared.clone(), cons, 2, 500);
+        let mut heard = Vec::new();
+        for _ in 0..4 {
+            let mut block = [7i32; 200];
+            let n = fill(&mut block);
+            heard.extend_from_slice(&block[..n]);
+            if heard.len() <= 600 {
+                assert_eq!(w.shared.position(), 0);
+            }
+        }
+        assert!(heard[..600].iter().all(|s| *s == 0));
+        assert_eq!(heard[600..], music[..200]);
+        assert_eq!(w.shared.consumed.load(Ordering::Acquire), 100);
+        assert_eq!(w.shared.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    /// Another song on the open device: from its first sample, with nothing left of the old one, its fade or its queue.
+    #[test]
+    fn a_switch_starts_the_new_track() {
+        for (fade, at) in [(0, 50_000), (0, 98_000), (20_000, 90_000)] {
+            let (mut w, _) = stopped_at(fade, at);
+            let c = numbered(&format!("switch-{fade}-{at}"), 30_000, 9_000);
+            let alone = drain(&mut worker(&c)).2;
+            let (tx, rx) = mpsc::channel();
+            w.shared.switching.store(1, Ordering::Release);
+            w.switch(Next { decoder: Decoder::open_path(&c).unwrap(), tag: 9, crossfade_frames: 0, norm_db: 0.0 }, Box::new(move |e| drop(tx.send(e))));
+            assert_eq!((w.shared.place(), w.shared.total.load(Ordering::Acquire), w.shared.switching.load(Ordering::Acquire)), ((9, 0), 30_000, 0));
+            let (_, tracks, rest) = drain(&mut w);
+            assert_eq!(tracks, vec![9], "no news of a track the caller knows about");
+            assert!(rest == alone, "fade {fade}, switched at {at}");
+            assert!(!rx.try_iter().any(|e| matches!(e, Event::Advanced(_) | Event::Ended)));
+        }
     }
 
     /// A 16-bit stereo WAV in which every frame is different, to tell exactly where playback goes on.

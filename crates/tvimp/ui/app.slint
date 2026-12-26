@@ -879,6 +879,7 @@ export component MainWindow inherits Window {
     in property <bool> normalize: true;
     in property <bool> gapless: true;
     in property <float> crossfade-secs;
+    in property <float> settle-secs;
     in property <bool> release-on-pause: true;
     // the Up next list's smooth scroll
     out property <length> q-max-y;
@@ -902,6 +903,8 @@ export component MainWindow inherits Window {
     callback out-gapless(bool);
     callback out-crossfade(float);
     callback out-release(bool);
+    // seconds, and whether the slider was let go
+    callback out-settle(float, bool);
     in-out property <bool> fs-open;
     in-out property <bool> settings-open;
     // the settings page: 0 playback, 1 library, 2 system, 3 shortcuts, 4 about
@@ -3040,6 +3043,22 @@ export component MainWindow inherits Window {
                             }
                             OptionRow { title: "Keep playing similar music"; text: "When the queue ends, a radio from its last track continues (tempo, genre, loudness)."; on: root.autoplay; toggled(v) => { root.out-autoplay(v); } }
                             OptionRow { title: "Release the device on pause"; text: root.bit-perfect ? "Exclusive mode mutes other apps; pausing gives the device back to them." : "Bit-perfect mode only."; on: root.release-on-pause; enabled: root.bit-perfect; toggled(v) => { root.out-release(v); } }
+                            OptionRow { title: root.settle-secs > 0 ? "Silence before the music  \u{00b7}  " + round(root.settle-secs * 10) / 10 + " s" : "Silence before the music"; text: root.bit-perfect ? "For DACs that fade in after opening and swallow the start. Not between songs of the same format." : "Bit-perfect mode only."; on: root.settle-secs > 0; enabled: root.bit-perfect; toggled(v) => { root.out-settle(v ? 1 : 0, true); } }
+                            HorizontalLayout {
+                                visible: root.settle-secs > 0 && root.bit-perfect;
+                                height: self.visible ? 46px : 0px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                padding-bottom: 10px;
+                                spacing: 12px;
+                                Text { text: "0.1 s"; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Slider { value: (root.settle-secs - 0.1) / 1.9; moved(v) => { root.out-settle(0.1 + round(v * 19) / 10, false); } committed(v) => { root.out-settle(0.1 + round(v * 19) / 10, true); } }
+                                }
+                                Text { text: "2 s"; font-size: 12px; color: Theme.faint; vertical-alignment: center; }
+                            }
                         }
                         SettingsCard {
                             title: "FULL-SCREEN PLAYER";

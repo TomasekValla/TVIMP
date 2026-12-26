@@ -73,6 +73,8 @@ pub enum Fidelity {
     /// Lossy source (MP3, AAC, ...): decoded samples reach the device unchanged, but there were no
     /// original samples to preserve.
     LossySource,
+    /// Lossless float samples (this many bits), turned into the device's whole numbers.
+    FloatSource(u32),
     NotBitPerfect(String),
 }
 
@@ -92,7 +94,7 @@ pub fn fidelity(src: &SourceFormat, dev: &DeviceFormat, mode: ShareMode, device:
         return Fidelity::NotBitPerfect(format!("resampled to {} Hz", dev.rate));
     }
     match src.bits {
-        None => Fidelity::LossySource,
+        None => src.float_bits().map_or(Fidelity::LossySource, Fidelity::FloatSource),
         Some(b) if dev.float || (dev.valid_bits as u32) < b => {
             Fidelity::NotBitPerfect(format!("{b}-bit file on a {}-bit device", dev.valid_bits))
         }
