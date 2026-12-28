@@ -42,6 +42,8 @@ pub struct Playback {
     tick: slint::Timer,
     /// Up next: every row, and the recycled slots showing the rows on screen (`q-rows-needed`)
     queue_items: Vec<QueueItem>,
+    /// The cover (its hash) of each of `queue_items`.
+    queue_covers: Vec<Option<String>>,
     queue_model: Rc<VecModel<QueueSlot>>,
     q_rows: (i32, i32),
     /// Sound deck + EQ (all neutral by default).
@@ -59,6 +61,8 @@ pub struct Playback {
     queued: Option<(u64, usize)>,
     queue_tag: u64,
     big_cover: Option<(usize, Image)>,
+    /// The playing track's cover (its hash) when it was last shown.
+    np_cover: Option<String>,
     error_count: u32,
     /// Stop when the current track ends (the next one waits, paused).
     pub stop_after: bool,
@@ -97,6 +101,7 @@ pub fn init(ui: &MainWindow) {
         status: None,
         tick: slint::Timer::default(),
         queue_items: Vec::new(),
+        queue_covers: Vec::new(),
         queue_model: Rc::new(VecModel::default()),
         q_rows: (0, 24),
         params: Params::default(),
@@ -109,6 +114,7 @@ pub fn init(ui: &MainWindow) {
         queued: None,
         queue_tag: 0,
         big_cover: None,
+        np_cover: None,
         error_count: 0,
         stop_after: false,
         seek_hold: None,
@@ -434,7 +440,13 @@ impl Playback {
         ui.set_total_secs(tr.duration.unwrap_or(0.0) as f32);
         ui.set_elapsed("0:00".into());
         ui.set_position(0.0);
-        // the thumbnail first, the big cover when decoded
+        self.show_cover(t, tr);
+    }
+
+    /// The playing track's cover: the thumbnail first, the big one when decoded.
+    fn show_cover(&mut self, t: usize, tr: &Track) {
+        let Some(ui) = self.ui() else { return };
+        self.np_cover = tr.cover.clone();
         let thumb = tr.cover.as_ref().and_then(|h| crate::ui::with_covers(|c| c.get(h)).flatten());
         ui.set_np_has_cover(thumb.is_some());
         ui.set_np_cover(thumb.unwrap_or_default());
@@ -1200,6 +1212,7 @@ impl Playback {
         let lib = a.scanner.shared.lib.read().unwrap();
         let start = self.pos.map_or(0, |p| p + 1);
         let mut items = Vec::new();
+        let mut covers = Vec::new();
         let mut total = 0.0;
         // repeat all: the queue goes round and round (the list shows the next 250, wrapping past the end);
         // repeat one: this track comes again first
@@ -1232,6 +1245,7 @@ impl Playback {
                     art: crate::ui::art_for(&t.display_title()),
                     current: false,
                 });
+                covers.push(t.cover.clone());
             }
         }
         let n = if repeat == 1 { len } else { len.saturating_sub(start) };
@@ -1253,15 +1267,17 @@ impl Playback {
             ui.set_queue_count(items.len() as i32);
         }
         // the covers already shown stay (no blink while a fresh copy is looked up)
-        for it in items.iter_mut() {
-            if !it.has_cover {
-                if let Some(old) = self.queue_items.iter().find(|o| o.has_cover && o.pos == it.pos && o.title == it.title) {
+        for (it, cover) in items.iter_mut().zip(&covers) {
+            if !it.has_cover && cover.is_some() {
+                let mut shown = self.queue_items.iter().zip(&self.queue_covers);
+                if let Some((old, _)) = shown.find(|(o, c)| o.has_cover && *c == cover && o.pos == it.pos && o.title == it.title) {
                     it.cover = old.cover.clone();
                     it.has_cover = true;
                 }
             }
         }
         self.queue_items = items;
+        self.queue_covers = covers;
         self.fill_queue_slots();
     }
 
@@ -1598,7 +1614,15 @@ pub fn remap() {
         }
     }
     if let Some(pb) = get() {
-        pb.borrow_mut().refresh_queue();
+        let mut p = pb.borrow_mut();
+        p.refresh_queue();
+        // the playing track's cover is another one now (a folder's image was added, replaced or removed)
+        if let Some((t, tr)) = p.current.and_then(|t| Some((t, track(t)?))).filter(|(_, tr)| p.xf.is_none() && tr.cover != p.np_cover) {
+            p.show_cover(t, &tr);
+            drop(p);
+            crate::integrations::show_media(&tr);
+            crate::fullscreen::cover_changed();
+        }
     }
 }
 

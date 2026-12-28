@@ -84,6 +84,22 @@ pub struct Track {
 }
 
 impl Track {
+    /// Whether the cover comes from the folder: no embedded picture, or none that could be read.
+    pub fn uses_folder_cover(&self) -> bool {
+        !self.embedded_pic || self.cover.is_none()
+    }
+
+    /// The folder's image is this one now. Returns whether the cover changed (an embedded picture stays).
+    pub fn set_folder_cover(&mut self, hash: Option<String>) -> bool {
+        if !self.uses_folder_cover() || self.cover == hash {
+            return false;
+        }
+        // from here on the cover is the folder's, not the unreadable embedded picture
+        self.embedded_pic = false;
+        self.cover = hash;
+        true
+    }
+
     pub fn file_name(&self) -> &str {
         self.path.rsplit(['\\', '/']).next().unwrap_or(&self.path)
     }
@@ -359,6 +375,23 @@ impl Library {
         }
     }
 
+    /// The image of a folder was read: its tracks without an embedded picture show it. Returns whether any changed
+    /// (`rebuilt` is left to the caller).
+    pub fn set_folder_cover(&mut self, dir: &Path, hash: &Option<String>) -> bool {
+        let mut tracks = self.folder_by_path.get(dir).map(|f| self.folders[*f].tracks.clone()).unwrap_or_default();
+        // files from outside the library are in no folder of the tree
+        tracks.extend(self.extra.iter().filter(|p| Path::new(p).parent() == Some(dir)).filter_map(|p| self.by_path.get(p)));
+        let mut changed = 0;
+        for i in tracks {
+            // a track that is not read yet finds its cover then
+            if self.tracks[i].stage >= STAGE_PROBED && self.tracks[i].set_folder_cover(hash.clone()) {
+                changed += 1;
+            }
+        }
+        self.changed_count += changed;
+        changed > 0
+    }
+
     fn build_tree(&mut self) {
         self.folders.clear();
         self.folder_by_path.clear();
@@ -451,21 +484,22 @@ impl Library {
 pub struct CacheFile {
     pub version: u32,
     pub tracks: Vec<Track>,
+    /// The cover images of the folders, by folder (absent in caches of 1.2.0 and older).
+    #[serde(default)]
+    pub folder_covers: HashMap<String, cover::FolderCover>,
 }
 
 pub const CACHE_VERSION: u32 = 1;
 
-pub fn load_cache() -> HashMap<String, Track> {
+/// The cache file (empty when there is none, or one of another version).
+pub fn load_cache() -> CacheFile {
     let path = crate::paths::cache_dir().join("library.json");
-    let Ok(bytes) = std::fs::read(&path) else { return HashMap::new() };
-    match serde_json::from_slice::<CacheFile>(&bytes) {
-        Ok(c) if c.version == CACHE_VERSION => c.tracks.into_iter().map(|t| (t.path.clone(), t)).collect(),
-        _ => HashMap::new(),
-    }
+    let file = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<CacheFile>(&b).ok());
+    file.filter(|c| c.version == CACHE_VERSION).unwrap_or_default()
 }
 
-pub fn save_cache(tracks: &[Track]) {
-    let file = CacheFile { version: CACHE_VERSION, tracks: tracks.to_vec() };
+pub fn save_cache(tracks: Vec<Track>, folder_covers: HashMap<String, cover::FolderCover>) {
+    let file = CacheFile { version: CACHE_VERSION, tracks, folder_covers };
     if let Ok(bytes) = serde_json::to_vec(&file) {
         let _ = crate::paths::write_atomic(&crate::paths::cache_dir().join("library.json"), &bytes);
     }

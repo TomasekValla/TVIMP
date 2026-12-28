@@ -661,13 +661,7 @@ impl App {
             if let Some(t) = self.playing.filter(|t| changed.contains(t)) {
                 let lib = shared.lib.read().unwrap();
                 if let Some(tr) = lib.tracks.get(t) {
-                    crate::media::track(
-                        tr.display_title(),
-                        tr.display_artist(),
-                        tr.album.clone().unwrap_or_default(),
-                        tr.cover.as_deref().map(crate::library::cover::thumb_path),
-                        tr.duration.unwrap_or(0.0),
-                    );
+                    crate::integrations::show_media(tr);
                 }
                 drop(lib);
                 // the window too, after this borrow ends
@@ -1470,7 +1464,7 @@ impl App {
         sort_tracks(&lib, &mut tracks, self.sort);
         // subfolders with the first cover found in each
         let mut subs = Vec::new();
-        self.sub_covers.clear();
+        let old_covers = std::mem::take(&mut self.sub_covers);
         for c in kids.iter().filter(|_| !flat) {
             let mut all = Vec::new();
             lib.folder_tracks_recursive(*c, &mut all);
@@ -1492,11 +1486,14 @@ impl App {
         let same = self.subs.row_count() == subs.len()
             && subs.iter().enumerate().all(|(i, s)| self.subs.row_data(i).is_some_and(|o| o.folder == s.folder && o.name == s.name));
         if same {
-            // the same subfolders (a library update): only what changed, the covers they show stay
+            // the same subfolders (a library update): only what changed, the covers they show stay (unless they are
+            // others now)
             for (i, mut s) in subs.into_iter().enumerate() {
                 if let Some(old) = self.subs.row_data(i) {
-                    s.cover = old.cover.clone();
-                    s.has_cover = old.has_cover;
+                    if old_covers.get(i) == self.sub_covers.get(i) {
+                        s.cover = old.cover.clone();
+                        s.has_cover = old.has_cover;
+                    }
                     if sub_differs(&old, &s) {
                         self.subs.set_row_data(i, s);
                     }
@@ -2779,8 +2776,10 @@ impl App {
         for slot in 0..self.visible.row_count() {
             let Some(old) = self.visible.row_data(slot) else { continue };
             let fresh = self.slot_data(old.r);
+            // another picture too: a folder's cover image can be replaced
+            let same_cover = |c: usize| old.covers.row_data(c).zip(fresh.covers.row_data(c)).is_some_and(|(a, b)| same_image(&a, &b));
             let same = old.has.row_count() == fresh.has.row_count()
-                && (0..fresh.has.row_count()).all(|c| old.has.row_data(c) == fresh.has.row_data(c));
+                && (0..fresh.has.row_count()).all(|c| old.has.row_data(c) == fresh.has.row_data(c) && same_cover(c));
             if !same {
                 self.visible.set_row_data(slot, fresh);
                 SETS.with(|c| { let mut v = c.get(); v[0] += 1; c.set(v); });

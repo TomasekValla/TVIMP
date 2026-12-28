@@ -21,6 +21,8 @@ pub fn config_dir() -> PathBuf {
 pub fn cache_dir() -> PathBuf {
     let p = std::env::var_os("TVIMP_CACHE_DIR")
         .map(PathBuf::from)
+        // unit tests never touch the cache of an installed TVIMP
+        .or_else(|| cfg!(test).then(|| std::env::temp_dir().join(format!("tvimp-test-cache-{}", std::process::id()))))
         .or_else(|| dirs().map(|d| d.cache_dir().to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("tvimp-cache"));
     let _ = std::fs::create_dir_all(&p);

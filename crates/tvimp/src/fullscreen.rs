@@ -112,6 +112,11 @@ pub fn track_changed(rate: u32, bpm: Option<f64>) {
     });
 }
 
+/// The playing track has another cover now: the wash is made again.
+pub fn cover_changed() {
+    backdrop();
+}
+
 thread_local! {
     /// The track the full-screen wash was made for.
     static BACKDROP_FOR: RefCell<Option<String>> = const { RefCell::new(None) };

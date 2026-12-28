@@ -45,6 +45,17 @@ fn cfg<R>(f: impl FnOnce(&crate::config::Config) -> R) -> Option<R> {
     crate::ui::app().and_then(|a| a.try_borrow().ok().map(|a| f(&a.cfg)))
 }
 
+/// The system's media overlay shows this track (again, when its tags or cover changed while it plays).
+pub fn show_media(track: &Track) {
+    crate::media::track(
+        track.display_title(),
+        track.display_artist(),
+        track.album.clone().unwrap_or_default(),
+        track.cover.as_deref().map(crate::library::cover::thumb_path),
+        track.duration.unwrap_or(0.0),
+    );
+}
+
 pub fn track_changed(_t: usize, track: &Track) {
     let b = track.badges();
     let quality = [b.codec.0, b.bits.0, b.rate.0, b.kbps.0].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{00b7} ");
@@ -60,13 +71,7 @@ pub fn track_changed(_t: usize, track: &Track) {
         cover_url: None,
     };
     NOW.with(|c| *c.borrow_mut() = Some(n.clone()));
-    crate::media::track(
-        n.title.clone(),
-        n.artist.clone(),
-        n.album.clone(),
-        track.cover.as_deref().map(crate::library::cover::thumb_path),
-        n.duration,
-    );
+    show_media(track);
     crate::desktop::now_playing(Some(if n.artist.is_empty() { n.title.clone() } else { format!("{} - {}", n.title, n.artist) }), true);
     discord_show(Some(&n));
     discord_cover(&n);

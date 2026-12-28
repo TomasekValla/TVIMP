@@ -95,7 +95,7 @@ fn main() {
     // development: what a radio from this track would play (reads the library cache only)
     if args.get(1).map(String::as_str) == Some("--radio-test") {
         let mut lib = library::Library::default();
-        let mut tracks: Vec<library::Track> = library::load_cache().into_values().collect();
+        let mut tracks: Vec<library::Track> = library::load_cache().tracks;
         tracks.sort_by(|a, b| a.path.cmp(&b.path));
         lib.set_tracks(tracks);
         for want in &args[2..] {

@@ -433,6 +433,53 @@ fn playlists_set(h: &mut Harness, ui: &crate::MainWindow, app: &Rc<RefCell<crate
     h.shot("playlists-left");
 }
 
+/// A folder's cover image comes, is overwritten, replaced and deleted while the window is open: the chip, the player and
+/// the queue follow (the cards: see the pictures). TVIMP_SNAP_FOLDER: a throw-away folder in the library's root with a few
+/// songs without a cover; its cover.jpg is written and deleted.
+fn covers_set(h: &mut Harness, ui: &crate::MainWindow, app: &Rc<RefCell<crate::ui::App>>) {
+    let crate::ui::Mode::Folder(dir) = app.borrow().mode.clone() else { return };
+    let file = dir.join("cover.jpg");
+    let root = app.borrow().cfg.roots.first().cloned().unwrap_or_default();
+    let write = |rgb: [u8; 3]| image::RgbImage::from_pixel(600, 600, image::Rgb(rgb)).save(&file).expect("write the cover");
+    // red, green or blue: what the middle of a picture is
+    let colour = |i: slint::Image| {
+        let b = i.to_rgba8()?;
+        let p = b.as_slice().get(b.as_slice().len() / 2)?;
+        [("red", p.r), ("green", p.g), ("blue", p.b)].into_iter().max_by_key(|c| c.1).map(|c| c.0)
+    };
+    let check = |h: &mut Harness, step: &str, wanted: Option<&str>, rescan: bool| {
+        if rescan {
+            app.borrow().scanner.rescan(vec![root.clone()]);
+        }
+        app.borrow_mut().show_folder(&root, true);
+        let chip = || ui.get_subs().iter().find(|s| dir.ends_with(s.name.as_str())).and_then(|s| s.has_cover.then(|| colour(s.cover)).flatten());
+        // without a rescan the live watch has to notice it
+        let t0 = std::time::Instant::now();
+        while chip() != wanted && t0.elapsed() < Duration::from_secs(20) {
+            h.settle(200);
+        }
+        h.settle(600);
+        let player = ui.get_np_has_cover().then(|| colour(ui.get_np_cover())).flatten();
+        let queue: Vec<_> = ui.get_queue_slots().iter().filter(|s| !s.q.title.is_empty()).map(|s| s.q.has_cover.then(|| colour(s.q.cover)).flatten()).collect();
+        let ok = chip() == wanted && player == wanted && !queue.is_empty() && queue.iter().all(|c| *c == wanted);
+        println!("covers {step}: {} (chip {:?}, player {player:?}, queue {queue:?})", if ok { "OK" } else { "MISMATCH" }, chip());
+        h.shot(&format!("covers-{step}-root"));
+        app.borrow_mut().show_folder(&dir, true);
+        h.settle(600);
+        h.shot(&format!("covers-{step}-cards"));
+    };
+    let _ = std::fs::remove_file(&file);
+    check(h, "0-none", None, true);
+    write([200, 30, 30]);
+    check(h, "1-added", Some("red"), true);
+    write([30, 30, 200]);
+    check(h, "2-overwritten-live", Some("blue"), false);
+    write([30, 200, 30]);
+    check(h, "3-replaced", Some("green"), true);
+    let _ = std::fs::remove_file(&file);
+    check(h, "4-deleted-live", None, false);
+}
+
 /// The full screen's sound column: preamp, headphone profiles and dynamics, empty and in use.
 fn tone_set(h: &mut Harness, ui: &crate::MainWindow) {
     crate::sound_file::start();
@@ -584,6 +631,7 @@ pub fn run(out: &Path) {
                 "mode" => mode_set(&mut h, &ui),
                 "light" => light_set(&mut h, &ui),
                 "graph" => graph_set(&mut h, &ui, &app),
+                "covers" => covers_set(&mut h, &ui, &app),
                 "playlists" => playlists_set(&mut h, &ui, &app),
                 other => println!("no such set: {other}"),
             }
